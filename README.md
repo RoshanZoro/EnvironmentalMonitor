@@ -29,23 +29,19 @@ A MicroPython project for real-time monitoring of **CO₂, temperature, humidity
 
 ---
 
-### 🔌 Wiring Diagram (ASCII)
+### 🔌 Wiring Diagram
 
-```
 
-Raspberry Pi Pico
-+---------------------+
-| GP0 (SDA) ---------+---- SCD4x SDA
-| GP1 (SCL) ---------+---- SCD4x SCL
-| GP1 (SCL) ---------+---- BME280 SCL
-| GP0 (SDA) ---------+---- BME280 SDA
-| GP8 (SDA) ---------+---- OLED SDA
-| GP9 (SCL) ---------+---- OLED SCL
-+---------------------+
+| Component          | Pin                                      |
+| ------------------ | ---------------------------------------- |
+| SCD4x (I2C0)       | SDA → GP0, SCL → GP1                     |
+| BME280 (I2C0)      | SDA → GP0, SCL → GP1                     |
+| OLED (SoftI2C)     | SDA → GP8, SCL → GP9                     |
 
-```
+
 
 > ⚠️ Note: The OLED uses **SoftI2C** to avoid conflicts with the primary I2C bus used by the sensors.
+
 
 ---
 
