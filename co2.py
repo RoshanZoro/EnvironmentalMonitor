@@ -1,0 +1,1784 @@
+from array import array
+from binascii import a2b_base64
+from machine import Pin, I2C, SoftI2C, PWM
+from time import sleep, sleep_ms, ticks_ms, ticks_diff, ticks_add
+import gc, json, math, random, framebuf, socket, network
+import time as _t
+try:
+    import ntptime
+except ImportError:
+    ntptime = None
+try:
+    import ssl
+except ImportError:
+    import ussl as ssl
+try:
+    import rp2
+except ImportError:
+    rp2 = None
+from scd4x import SCD4X
+from ssd1306 import SSD1306_I2C
+import bme280
+from config import WIFI_NETWORKS, LAT, LON, TZ, FINNHUB_KEY
+
+# ================= SETTINGS =================
+WIFI_MIN_RSSI = -80              # weaker than this: only used if nothing better is in range
+WIFI_RETRY_MS = 30000            # give up on a connection attempt after this long
+WIFI_TXPOWER = 10                # radio power in dBm (lower = smaller current spikes), None = default
+NEWS_URL = "https://feeds.nos.nl/nosnieuwsalgemeen"            # Dutch
+# NEWS_URL = "https://feeds.bbci.co.uk/news/world/rss.xml"     # English
+
+CO2_OK, CO2_HIGH, CO2_BAD = 800, 1200, 2000     # screen and LED only, never any sound
+CO2_UNSAFE = 5000            # 8-hour workplace limit; the only level that sounds the alarm
+CO2_CLEAR = 4500             # alarm ends below this
+UNSAFE_SAMPLES = 3           # samples in a row (~15 s), so breathing on the sensor can't trigger it
+STALL_MS, ERROR_MS = 8000, 20000   # no sample for 8 s -> restart sensor; 20 s -> show OFFLINE
+W_SCD = 0.5                  # weight of SCD4x in temp/RH average (0 = BME280 only)
+TREND_PPM = 25               # change over ~60 s that shows the arrow
+
+RAIN_PCT = 50                # rain probability (%) that counts as "rain"
+WX_EVERY_MS = 15 * 60 * 1000
+NEWS_EVERY_MS = 10 * 60 * 1000
+NEWS_COUNT = 3
+TICKER_EVERY_MS = 60 * 1000      # one symbol is refreshed per interval (whole list ~16 min)
+TICKER_FAST_MS = 15 * 1000       # ...but faster until every symbol has a first price
+TICKER_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{}?range=1d&interval=1d"
+UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+# (display name, Yahoo symbol, Finnhub symbol or None), 4 rows per screen.
+# With a key, Finnhub is tried first; a symbol it can't serve on the free plan falls back to Yahoo.
+TICKER_PAGES = (
+    ("FX & CRYPTO", (("EURUSD", "EURUSD=X", "OANDA:EUR_USD"), ("USDJPY", "JPY=X", "OANDA:USD_JPY"),
+                     ("BTC", "BTC-USD", "BINANCE:BTCUSDT"), ("ETH", "ETH-USD", "BINANCE:ETHUSDT"))),
+    ("STOCKS", (("AAPL", "AAPL", "AAPL"), ("MSFT", "MSFT", "MSFT"),
+                ("NVDA", "NVDA", "NVDA"), ("GOOGL", "GOOGL", "GOOGL"))),
+    ("STOCKS", (("AMZN", "AMZN", "AMZN"), ("TSLA", "TSLA", "TSLA"),
+                ("META", "META", "META"), ("ASML", "ASML.AS", None))),
+    ("COMMODITIES", (("WTI", "CL=F", "OANDA:WTICO_USD"), ("BRENT", "BZ=F", "OANDA:BCO_USD"),
+                     ("GOLD", "GC=F", "OANDA:XAU_USD"), ("SILVER", "SI=F", "OANDA:XAG_USD"))),
+)
+GRAPH_STEP_MS = 90 * 1000        # one graph column per 90 s: 120 columns = 3 hours
+SLIDE_MS = 350                   # page slide animation, 0 = off
+NEWS_EVERY_CYCLES = 3        # show headlines every Nth screen cycle
+
+NIGHT_START, NIGHT_END = 22, 7   # night mode from 22:00 to 07:00 (local time)
+NIGHT_LED = 0.03                 # LED brightness at night (0-1)
+NIGHT_OLED, DAY_OLED = 0, 255    # OLED contrast (0-255)
+DAY_LED = 1.0                    # LED brightness during the day (0-1)
+ERR_LED = 1500                   # LED level while CO2 is offline (0-65535, very dim)
+
+BUZZER_ENABLED = True            # piezo/speaker on GP20
+BOOT_MELODY = True               # quiet little tune at startup
+# For a piezo driven by PWM, loudness peaks at 50% duty (32768) - that's the setting where the
+# pin actually toggles the most; near 0 or near 65535 it's mostly just sitting LOW or HIGH, so it's
+# quiet either way. So "quieter" settings move duty AWAY from 32768, "louder" ones move TOWARD it.
+BOOT_VOL = 2000                  # boot melody duty (quiet: far from 32768)
+ACK_VOL = 12000                  # short click when the button snoozes the alarm
+ALARM_VOL = 32768                # 50%, the loudest a PWM piezo gets
+ALARM_EVERY_MS = 8000            # how often the alarm repeats
+SNOOZE_MS = 10 * 60 * 1000       # front button or BOOTSEL mutes the alarm for this long
+BTN_POLL_MS = 150                # how often the BOOTSEL button is checked
+
+USE_WIFI = True                  # set False to test whether Wi-Fi causes the stalls
+ONLINE_FETCH = True              # False: stay connected but download nothing (stall test)
+SOFT_PRESSURE = True             # CO2 pressure correction in software: ppm x 1013.25 / hPa (BME280)
+NTP_EVERY_MS = 60 * 60 * 1000    # re-sync the clock every hour
+STD_OFFSET = 3600                # standard time offset from UTC in seconds (NL = +1 h)
+EU_DST = True                    # +1 h between last Sunday of March and last Sunday of October
+STATUS_EVERY_MS = 60000          # console status summary interval
+FESTIVE = True                   # holiday screens and snow (needs the NTP clock)
+FESTIVE_TEST = None              # preview a theme any day: "xmas" "yule" "advent3" "epiphany" "palm"
+                                 # "goodfri" "easter" "eggs" "ascension" "pentecost"
+
+WARMUP, RUN, ERROR = 0, 1, 2
+P_CO2, P_WX, P_RAIN, P_NEWS, P_FEST, P_TICK, P_GRAPH = 0, 1, 2, 3, 4, 5, 6
+SHOW_MS = {P_CO2: 40000, P_WX: 7000, P_RAIN: 6000, P_NEWS: 8000, P_FEST: 8000, P_TICK: 6000,
+           P_GRAPH: 8000}
+
+WX_URL = ("https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}"
+          "&current=temperature_2m,weather_code,is_day"
+          "&hourly=precipitation_probability&daily=uv_index_max"
+          "&timezone={}&forecast_days=1").format(LAT, LON, TZ)
+
+# ================= HARDWARE =================
+i2c = I2C(0, scl=Pin(1), sda=Pin(0), freq=100000)
+i2c_oled = SoftI2C(scl=Pin(9), sda=Pin(8))
+scd = SCD4X(i2c)
+bme = None
+oled = SSD1306_I2C(128, 64, i2c_oled)
+
+led = PWM(Pin(19))
+led.freq(1000)
+led.duty_u16(0)
+
+buzzer = PWM(Pin(20))
+buzzer.freq(2000)
+buzzer.duty_u16(0)
+
+snooze_btn = Pin(22, Pin.IN, Pin.PULL_UP)      # front button on the PCB, to GND
+
+wlan = network.WLAN(network.STA_IF)
+
+# ================= DIAGNOSTICS =================
+boot = ticks_ms()
+stats = {"samples": 0, "stalls": 0, "idle": 0, "restarts": 0, "scd_err": 0, "crc": 0,
+         "bme_err": 0, "oled_err": 0, "weather_ok": 0, "weather_fail": 0,
+         "news_ok": 0, "news_fail": 0, "clock_ok": 0, "clock_fail": 0, "ticker_ok": 0, "ticker_fail": 0}
+t_fetch = t_bme = None                 # ticks of last fetch end / BME read
+wifi_was = None
+http_bytes = 0
+t_oled_log = 0
+
+
+# ---- clock (NTP -> RTC in UTC, local time = UTC + offset with EU daylight saving) ----
+DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+clock_set = False
+t_sync = None
+
+
+def last_sunday(y, m):
+    wd = _t.localtime(_t.mktime((y, m, 31, 1, 0, 0, 0, 0)))[6]      # weekday of the 31st
+    return 31 - (wd + 1) % 7
+
+
+def tz_offset(utc):
+    if not EU_DST:
+        return STD_OFFSET
+    y = _t.localtime(utc)[0]
+    start = _t.mktime((y, 3, last_sunday(y, 3), 1, 0, 0, 0, 0))      # 01:00 UTC
+    end = _t.mktime((y, 10, last_sunday(y, 10), 1, 0, 0, 0, 0))
+    return STD_OFFSET + 3600 if start <= utc < end else STD_OFFSET
+
+
+def local_tuple():
+    """(y, mo, d, h, mi, s, weekday, yday) in local time, or None until synced."""
+    if not clock_set:
+        return None
+    u = _t.time()
+    return _t.localtime(u + tz_offset(u))
+
+
+def log(tag, *a):
+    t = ticks_diff(ticks_ms(), boot) // 1000
+    stamp = "{:02d}:{:02d}:{:02d}".format(t // 3600, t // 60 % 60, t % 60)
+    lt = local_tuple()
+    if lt:
+        stamp += " {:02d}:{:02d}:{:02d}".format(lt[3], lt[4], lt[5])
+    print("[{}] {:<6}".format(stamp, tag), *a)
+
+
+def ago(t):
+    return "never" if t is None else "{:.1f}s ago".format(ticks_diff(ticks_ms(), t) / 1000)
+
+
+def rssi():
+    try:
+        return wlan.status("rssi")
+    except Exception:
+        return "?"
+
+
+def probe_scd():
+    """Is the SCD4x on the bus, and is it measuring or idle (reset)?"""
+    out = []
+    try:
+        out.append("bus " + ("ok" if 0x62 in i2c.scan() else "0x62 MISSING"))
+    except OSError as e:
+        out.append("scan err {}".format(e))
+    try:
+        out.append("status 0x{:04x}".format(scd._read_words(0xE4B8, 1)[0]))
+    except Exception as e:
+        out.append("status err {}: {}".format(type(e).__name__, e))
+    try:                                   # only answers while the sensor is IDLE
+        scd._read_words(0x2313, 1)
+        out.append("IDLE (not measuring)")
+    except Exception:
+        out.append("measuring (no answer to idle-only cmd)")
+    return " | ".join(out)
+
+
+def bootsel_pressed():
+    """True if the Pico's onboard BOOTSEL button is held. Polled sparingly (see BTN_POLL_MS):
+    on the Pico W this briefly pauses flash access on both cores while it checks."""
+    if rp2 is None:
+        return False
+    try:
+        return bool(rp2.bootsel_button())
+    except Exception:
+        return False
+
+
+# ================= BUZZER (piezo/speaker on GP20) =================
+def beep(freq, ms, vol):
+    if not BUZZER_ENABLED:
+        return
+    buzzer.freq(freq)
+    buzzer.duty_u16(vol)
+    sleep_ms(ms)
+    buzzer.duty_u16(0)
+
+
+def play(notes, vol):
+    """notes: list of (freq, ms); freq 0 = rest."""
+    if not BUZZER_ENABLED:
+        return
+    for f, ms in notes:
+        if f:
+            buzzer.freq(f)
+            buzzer.duty_u16(vol)
+        else:
+            buzzer.duty_u16(0)
+        sleep_ms(ms)
+    buzzer.duty_u16(0)
+
+
+BOOT_TUNE = ((523, 90), (0, 15), (659, 90), (0, 15), (784, 90), (0, 15), (1047, 150))   # C E G C, quiet
+
+
+def boot_melody():
+    play(BOOT_TUNE, BOOT_VOL)
+
+
+def ack_beep():
+    beep(600, 45, ACK_VOL)
+
+
+def alarm_sound():
+    play(((3200, 100), (0, 40)) * 6, ALARM_VOL)
+
+
+unsafe_n = 0
+alarm_on = False
+alarm_t = 0
+snooze_t = None
+
+
+def alarm_update(ppm, now):
+    """Call once per CO2 sample."""
+    global unsafe_n, alarm_on, alarm_t, snooze_t
+    unsafe_n = unsafe_n + 1 if ppm >= CO2_UNSAFE else 0
+    started = False
+    if not alarm_on:
+        if unsafe_n < UNSAFE_SAMPLES:
+            return
+        alarm_on = started = True
+        log("BUZZER", "ALARM: CO2 {} ppm".format(ppm))
+    elif ppm < CO2_CLEAR:
+        alarm_on = False
+        snooze_t = None
+        log("BUZZER", "alarm over, CO2 {} ppm".format(ppm))
+        return
+    if snooze_t is not None:
+        if ticks_diff(now, snooze_t) < SNOOZE_MS:
+            return
+        snooze_t = None
+    if started or ticks_diff(now, alarm_t) >= ALARM_EVERY_MS:
+        alarm_t = now
+        alarm_sound()
+
+
+def alarm_snooze(now):
+    global snooze_t
+    if alarm_on and snooze_t is None:
+        snooze_t = now
+        log("BUZZER", "alarm snoozed for {} min".format(SNOOZE_MS // 60000))
+        ack_beep()
+
+
+# ================= SENSOR HELPERS =================
+def num(s):
+    if isinstance(s, str):
+        s = "".join(c for c in s if c in "0123456789.-")
+    return float(s)
+
+
+def read_bme():
+    global bme
+    try:
+        if bme is None:
+            bme = bme280.BME280(i2c=i2c, address=0x76)
+        t, p, h = bme.values
+    except RuntimeError as e:
+        raise OSError(str(e))
+    return num(t), num(p), num(h)
+
+
+def restart(idle=False):
+    stats["restarts"] += 1
+    log("SCD4x", "restart #{}{}".format(stats["restarts"], " (was idle, start only)" if idle else ""))
+    if not idle:
+        try:
+            scd.stop_periodic_measurement()
+        except OSError as e:
+            log("SCD4x", "stop failed:", e)
+        sleep(1)
+    try:
+        scd.start_periodic_measurement()
+    except OSError as e:
+        log("SCD4x", "start FAILED:", e)
+
+
+contrast = None
+
+
+def oled_brightness(level, dim):
+    # contrast alone stays fairly bright at 0; short pre-charge and low VCOMH dim the panel further
+    for c in (0x81, level, 0xD9, 0x11 if dim else 0xF1, 0xDB, 0x00 if dim else 0x30):
+        oled.write_cmd(c)
+
+
+def oled_reinit():
+    global oled, contrast
+    contrast = None              # re-apply after the display comes back
+    try:
+        oled = SSD1306_I2C(128, 64, i2c_oled)
+    except OSError:
+        pass
+
+
+def safe(fn, *a):
+    global t_oled_log
+    try:
+        fn(*a)
+    except Exception as e:
+        stats["oled_err"] += 1
+        if ticks_diff(ticks_ms(), t_oled_log) > 5000:
+            t_oled_log = ticks_ms()
+            log("OLED", "error {}: {}".format(type(e).__name__, e))
+        if isinstance(e, OSError):
+            oled_reinit()
+
+
+# ================= ONLINE DATA =================
+NETS = [n for n in WIFI_NETWORKS if n[0]]
+wifi_idx = -1             # network currently tried / connected
+wifi_skip = {}            # network index -> ticks until which it is skipped after a failed attempt
+wifi_attempt = False      # connect() issued and not successful yet
+wifi_try = 0
+
+
+def wifi_pick():
+    """Pick the first listed network with a usable signal, skipping ones that just failed."""
+    global wifi_idx
+    now = ticks_ms()
+    ok = [i for i in range(len(NETS)) if ticks_diff(wifi_skip.get(i, now), now) <= 0]
+    if not ok:
+        wifi_skip.clear()
+        ok = list(range(len(NETS)))
+    if len(ok) == 1:
+        wifi_idx = ok[0]
+        return
+    seen = {}
+    try:
+        for r in wlan.scan():                              # blocks ~2 s, only on (re)connect
+            name = r[0].decode() if isinstance(r[0], bytes) else r[0]
+            if r[3] > seen.get(name, -200):
+                seen[name] = r[3]
+    except Exception as e:
+        log("WIFI", "scan failed:", e)
+    usable = [i for i in ok if seen.get(NETS[i][0], -200) >= WIFI_MIN_RSSI]
+    best = usable[0] if usable else None
+    if best is None:
+        for i in ok:
+            n = NETS[i][0]
+            if n in seen and (best is None or seen[n] > seen[NETS[best][0]]):
+                best = i
+    if best is None:                                       # none visible (hidden?): try the next one
+        later = [i for i in ok if i > wifi_idx]
+        best = later[0] if later else ok[0]
+    wifi_idx = best
+    known = ["{} {}".format(NETS[i][0], seen[NETS[i][0]]) for i in ok if NETS[i][0] in seen]
+    log("WIFI", "in range:", ", ".join(known) if known else "none of the known networks",
+        "-> choosing", NETS[best][0])
+
+
+def wifi_connect():
+    global wifi_attempt, wifi_try
+    wifi_pick()
+    name, pw = NETS[wifi_idx]
+    log("WIFI", "connecting to", name)
+    try:
+        if pw:
+            wlan.connect(name, pw)
+        else:
+            wlan.connect(name)
+    except OSError as e:
+        log("WIFI", "connect error:", e)
+    wifi_attempt = True
+    wifi_try = ticks_ms()
+
+
+wx = None        # weather dict, filled by fetch_weather()
+news = []        # list of headline strings
+
+
+class HTTPError(ValueError):
+    """HTTP status other than 200; the status code is e.args[0]."""
+
+
+def http_get(url, max_bytes=8000, ua="pico", extra=""):
+    """Minimal HTTPS GET. Uses HTTP/1.0 so servers don't send chunked data."""
+    global http_bytes
+    _, _, host, path = url.split("/", 3)
+    gc.collect()
+    s = socket.socket()
+    try:
+        s.settimeout(8)
+        s.connect(socket.getaddrinfo(host, 443)[0][-1])
+        try:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.verify_mode = ssl.CERT_NONE
+            s = ctx.wrap_socket(s, server_hostname=host)
+        except AttributeError:
+            s = ssl.wrap_socket(s, server_hostname=host)
+        req = "GET /{} HTTP/1.0\r\nHost: {}\r\nUser-Agent: {}\r\nAccept: */*\r\n{}Connection: close\r\n\r\n"
+        s.write(req.format(path, host, ua, extra).encode())
+        data = b""
+        try:
+            while len(data) < max_bytes:
+                chunk = s.read(1024)
+                if not chunk:
+                    break
+                data += chunk
+        except OSError:
+            if not data:
+                raise
+    finally:
+        s.close()
+    head, _, body = data.partition(b"\r\n\r\n")
+    try:
+        code = int(head[9:12].decode())
+    except Exception:
+        raise ValueError("bad response " + str(head[:20]))
+    if code != 200:
+        raise HTTPError(code)
+    http_bytes = len(body)
+    return body
+
+
+def fetch_weather():
+    global wx
+    d = json.loads(http_get(WX_URL, 6000))
+    cur = d["current"]
+    tm = cur["time"]                                   # "2026-09-19T14:15"
+    h, m = int(tm[11:13]), int(tm[14:16])
+    probs = [p or 0 for p in d["hourly"]["precipitation_probability"]][:24]
+
+    rain = None
+    start = None
+    for i in range(h, len(probs)):
+        if probs[i] >= RAIN_PCT:
+            start = i
+            break
+    if start is not None:
+        end, peak = len(probs), 0
+        for i in range(start, len(probs)):
+            if probs[i] < RAIN_PCT:
+                end = i
+                break
+            peak = max(peak, probs[i])
+        rain = {"start": start, "end": end, "peak": peak}
+
+    uv = d["daily"]["uv_index_max"][0] or 0
+    wx = {
+        "temp": cur["temperature_2m"],
+        "code": cur["weather_code"],
+        "night": not cur.get("is_day", 1),
+        "uv": int(round(uv)),
+        "pmax": max(probs[h:] or [0]),
+        "rain": rain,
+        "min0": h * 60 + m,
+        "date": tm[:10],
+        "t0": ticks_ms(),
+    }
+    r_txt = ("{:02d}:00-{:02d}:00 {}%".format(rain["start"], rain["end"] % 24, rain["peak"])
+             if rain else "none")
+    return "{}C code {} UV {} rain {}".format(wx["temp"], wx["code"], wx["uv"], r_txt)
+
+
+def fetch_news():
+    global news
+    body = http_get(NEWS_URL, 7000)
+    s = bytes(b for b in body if b < 128).decode()     # OLED font is ASCII only
+    out = []
+    i = s.find("<item")
+    while i >= 0 and len(out) < NEWS_COUNT:
+        a = s.find("<title>", i)
+        b = s.find("</title>", a) if a >= 0 else -1
+        if a < 0 or b < 0:
+            break
+        t = s[a + 7:b].replace("<![CDATA[", "").replace("]]>", "")
+        while True:                                    # numeric entities -> apostrophe
+            j = t.find("&#")
+            k = t.find(";", j) if j >= 0 else -1
+            if k < 0:
+                break
+            t = t[:j] + "'" + t[k + 1:]
+        for ent, ch in (("&quot;", '"'), ("&apos;", "'"), ("&lt;", "<"),
+                        ("&gt;", ">"), ("&amp;", "&")):
+            t = t.replace(ent, ch)
+        t = " ".join(t.split())
+        if t:
+            out.append(t)
+        i = s.find("<item", b)
+    if not out:
+        raise ValueError("no headlines parsed from {} bytes".format(len(s)))
+    news = out
+    return "{} headlines, first: {}".format(len(out), out[0][:40])
+
+
+quotes = {}                                # Yahoo symbol -> (price, % change vs previous close)
+TICKER_FLAT = [(n, y, f) for _, rows in TICKER_PAGES for n, y, f in rows]
+tick_i = 0
+fh_bad = set()          # symbols Finnhub could not serve -> use Yahoo for them
+fh_off = False          # True if Finnhub rejected every key
+
+
+def jnum(s, key):
+    """Number after "key": in a JSON string (works on truncated responses)."""
+    i = s.find('"' + key + '":')
+    if i < 0:
+        raise ValueError("no " + key)
+    i += len(key) + 3
+    j = i
+    while j < len(s) and s[j] in "0123456789.-eE+":
+        j += 1
+    return float(s[i:j])
+
+
+def fmt_price(p):
+    if p >= 100000:
+        return "{:.0f}k".format(p / 1000)
+    if p >= 1000:
+        return "{:.0f}".format(p)
+    if p >= 100:
+        return "{:.1f}".format(p)
+    if p >= 10:
+        return "{:.2f}".format(p)
+    return "{:.3f}".format(p)
+
+
+def fmt_pct(v):
+    a = abs(v)
+    return ("+" if v >= 0 else "-") + ("{:.1f}".format(a) if a < 10 else "{:.0f}".format(a))
+
+
+def fetch_finnhub(fsym):
+    body = http_get("https://finnhub.io/api/v1/quote?symbol=" + fsym, 2500, UA,
+                    "X-Finnhub-Token: " + FINNHUB_KEY + "\r\n")
+    s = bytes(b for b in body if b < 128).decode()
+    p = jnum(s, "c")
+    prev = jnum(s, "pc")
+    if not p or not prev:
+        raise ValueError("no data (c=0)")            # Finnhub answers zeros for unsupported symbols
+    return p, (p - prev) / prev * 100
+
+
+def fetch_yahoo(sym):
+    body = http_get(TICKER_URL.format(sym.replace("^", "%5E")), 4500, UA)
+    s = bytes(b for b in body if b < 128).decode()
+    p = jnum(s, "regularMarketPrice")
+    prev = jnum(s, "chartPreviousClose")
+    return p, (p - prev) / prev * 100 if prev else 0
+
+
+def fetch_ticker():
+    """Refresh ONE symbol per call (round robin) so each request stays small."""
+    global tick_i, fh_off
+    name, ysym, fsym = TICKER_FLAT[tick_i % len(TICKER_FLAT)]
+    tick_i += 1
+    src = "YH"
+    if FINNHUB_KEY and not fh_off and fsym and ysym not in fh_bad:
+        try:
+            p, pct = fetch_finnhub(fsym)
+            src = "FH"
+        except HTTPError as e:
+            code = e.args[0] if e.args else 0
+            if code == 429:
+                log("TICKER", name, "Finnhub rate limit -> Yahoo this time")
+            elif code == 401:
+                fh_off = True
+                log("TICKER", "Finnhub rejected the key (HTTP 401) -> Yahoo only")
+            else:
+                fh_bad.add(ysym)
+                log("TICKER", name, "not available on Finnhub (HTTP {}) -> Yahoo".format(code))
+        except ValueError as e:
+            fh_bad.add(ysym)
+            log("TICKER", name, "Finnhub gave no usable data ({}) -> Yahoo".format(e))
+    if src == "YH":
+        p, pct = fetch_yahoo(ysym)
+    quotes[ysym] = (p, pct)
+    return "{} {} {}% [{}]".format(name, fmt_price(p), fmt_pct(pct), src)
+
+
+def sync_clock():
+    global clock_set, t_sync
+    if ntptime is None:
+        raise ValueError("ntptime module missing")
+    err = None
+    for host in ("pool.ntp.org", "time.cloudflare.com", "time.google.com"):
+        try:
+            ntptime.host = host
+            ntptime.timeout = 2
+            ntptime.settime()                  # sets the RTC to UTC
+            clock_set, t_sync = True, ticks_ms()
+            lt = local_tuple()
+            return "{} -> local {:02d}:{:02d}:{:02d} (offset {} h)".format(
+                host, lt[3], lt[4], lt[5], tz_offset(_t.time()) // 3600)
+        except Exception as e:
+            err = e
+    raise err
+
+
+def run_fetch(name, fn):
+    """Run a fetch, log start/result/duration, return True on success."""
+    global t_fetch
+    gc.collect()
+    t0 = ticks_ms()
+    log("FETCH", name, "start | heap", gc.mem_free(), "| rssi", rssi())
+    try:
+        msg = fn()
+        ok = True
+        stats[name + "_ok"] += 1
+        log("FETCH", name, "OK in {} ms{} | {}".format(
+            ticks_diff(ticks_ms(), t0),
+            "" if name == "clock" else ", {} bytes".format(http_bytes), msg))
+    except Exception as e:
+        ok = False
+        stats[name + "_fail"] += 1
+        log("FETCH", name, "FAILED after {} ms: {}: {}".format(
+            ticks_diff(ticks_ms(), t0), type(e).__name__, e))
+    t_fetch = ticks_ms()
+    return ok
+
+
+def local_min(now):
+    """Minutes since midnight: real clock if synced, else extrapolated from the last weather fetch."""
+    lt = local_tuple()
+    if lt:
+        return lt[3] * 60 + lt[4]
+    return wx["min0"] + ticks_diff(now, wx["t0"]) // 60000
+
+
+def rain_soon(now):
+    if not wx or not wx["rain"]:
+        return None
+    lt = local_tuple()
+    if lt and "{:04d}-{:02d}-{:02d}".format(lt[0], lt[1], lt[2]) != wx["date"]:
+        return None              # forecast is for yesterday, wait for the refresh
+    r = wx["rain"]
+    return None if local_min(now) >= r["end"] * 60 else r
+
+
+def is_night(now):
+    if not clock_set and not wx:
+        return False             # no clock yet
+    h = (local_min(now) // 60) % 24
+    if NIGHT_START > NIGHT_END:
+        return h >= NIGHT_START or h < NIGHT_END
+    return NIGHT_START <= h < NIGHT_END
+
+
+def classify(code):
+    if code == 0:
+        return "sun", "Clear sky"
+    if code == 1:
+        return "sun", "Mostly clear"
+    if code == 2:
+        return "part", "Partly cloudy"
+    if code == 3:
+        return "cloud", "Overcast"
+    if code in (45, 48):
+        return "fog", "Fog"
+    if 51 <= code <= 57:
+        return "rain", "Drizzle"
+    if 61 <= code <= 67:
+        return "rain", "Rain"
+    if 71 <= code <= 77 or code in (85, 86):
+        return "snow", "Snow"
+    if 80 <= code <= 82:
+        return "rain", "Showers"
+    if code >= 95:
+        return "storm", "Thunderstorm"
+    return "cloud", "Cloudy"
+
+
+def uv_label(u):
+    return "Low" if u < 3 else "Mod" if u < 6 else "High" if u < 8 else "VHigh" if u < 11 else "Xtrm"
+
+
+# ================= LED =================
+led_scale = 1.0
+
+
+def set_led(v):
+    led.duty_u16(int(v * led_scale))
+
+
+def breathe(now, period):
+    ph = (now % period) * 2 / period
+    t = ph if ph < 1 else 2 - ph
+    set_led(t * t * 65535)
+
+
+def blink(now, period):
+    set_led(65535 if (now % period) < period // 2 else 0)
+
+
+def led_update(now, state, co2, age):
+    if state == WARMUP:
+        breathe(now, 2000)
+    elif state == ERROR:                       # one very dim short blink every 3 s
+        set_led(ERR_LED if now % 3000 < 150 else 0)
+    elif co2 < CO2_OK:
+        set_led(6000 if age < 80 else 0)
+    elif co2 < CO2_HIGH:
+        breathe(now, 3000)
+    elif co2 < CO2_UNSAFE:
+        blink(now, 1000)
+    else:
+        blink(now, 300)
+
+
+# ================= DRAWING PRIMITIVES =================
+def ctext(s, y, c=1):
+    oled.text(s, max(0, (128 - 8 * len(s)) // 2), y, c)
+
+
+def big(s, x, y, k=2, c=1):
+    """Text scaled up k times."""
+    w = 8 * len(s)
+    buf = bytearray(w)
+    framebuf.FrameBuffer(buf, w, 8, framebuf.MONO_VLSB).text(s, 0, 0, 1)
+    for i in range(w):
+        col = buf[i]
+        if col:
+            for j in range(8):
+                if (col >> j) & 1:
+                    oled.fill_rect(x + i * k, y + j * k, k, k, c)
+
+
+# DejaVu Sans Bold digits, 15x22 px, 1 bit, column-major (45 bytes each)
+DIGITS = a2b_base64(
+    "AMD4/P4/Dw8PP/78+MAAAP////8AAAAAAP////8AAAAHDx8/PDw8Px8PBwAAAAAAAB4P////AAAAAAAAAAAAAAAA////"
+    "AAAAAAAAAAAAADw8Pz8/PDw8AAAAAAAeHg8PDw8f//78+AAAAAAAAMDg8Ph+Px8HAQAAAAA+Pz8/Pzw8PDw8PAAAAAAe"
+    "Dw8PDw8f//7++AAAAAAAAA4ODh4f///58AAAAB4ePDw8PDw+Px8PBwAAAAAAAMDw/D//////AAAAAPD8/8/DwMD/////"
+    "wMAAAAMDAwMDAwM/Pz8/AwMAAAD/////j4+Pjw8PAAAAAAAPDwcHBwcP///+/AAAAAAeHjw8PDw+Px8PBwAAAADg+Px+"
+    "Hw8PDw8PDgAAAD//////DwcHD//+/PAAAAADDx8/PDw8Ph8fBwEAAA8PDw8PDw/P////PwAAAAAAAACA8P7/fw8BAAAA"
+    "AAAAIDw/Px8DAAAAAAAAAAD8/v7/DwcP//7+/AAAAMDx+/8fDw4PH//78cAAAAMPHx8+PDg8Ph8fDwEAAOD8/v4fDw8P"
+    "/v788AAAAAMPHz88ODg8v////x8AAAAcPDw8PDw+Hw8HAQAA")
+
+
+def num_w(s):
+    return sum(16 if c in "0123456789" else 5 if c == ":" else 9 for c in s) - 1
+
+
+def big_num(s, x, y):
+    """Large text: digits, minus, colon and degree sign (written as *)."""
+    for ch in s:
+        if ch == "-":
+            oled.fill_rect(x, y + 11, 7, 3, 1)
+            x += 9
+        elif ch == ":":
+            oled.fill_rect(x, y + 6, 3, 3, 1)
+            oled.fill_rect(x, y + 15, 3, 3, 1)
+            x += 5
+        elif ch == "*":
+            disc(x + 3, y + 3, 3)
+            disc(x + 3, y + 3, 1, 0)
+            x += 9
+        else:
+            i = int(ch) * 45
+            glyph = framebuf.FrameBuffer(bytearray(DIGITS[i:i + 45]), 15, 24, framebuf.MONO_VLSB)
+            oled.blit(glyph, x, y, 0)
+            x += 16
+
+
+def title_bar(title, tag=""):
+    oled.fill_rect(0, 0, 128, 11, 1)
+    for x in (0, 127):
+        oled.pixel(x, 0, 0)
+        oled.pixel(x, 10, 0)
+    oled.text(title, 3, 2, 0)
+    oled.text(tag, 125 - 8 * len(tag), 2, 0)
+
+
+def disc(cx, cy, r, c=1):
+    for dy in range(-r, r + 1):
+        dx = int((r * r - dy * dy) ** 0.5)
+        oled.hline(cx - dx, cy + dy, 2 * dx + 1, c)
+
+
+def wrap(s, width=16, maxlines=6):
+    lines, cur = [], ""
+    for w in s.split():
+        while len(w) > width:
+            if cur:
+                lines.append(cur)
+                cur = ""
+            lines.append(w[:width])
+            w = w[width:]
+        if not cur:
+            cur = w
+        elif len(cur) + 1 + len(w) <= width:
+            cur += " " + w
+        else:
+            lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    if len(lines) > maxlines:
+        lines = lines[:maxlines]
+        lines[-1] = lines[-1][:13] + "..."
+    return lines
+
+
+# ================= WEATHER ICONS (icon box: cx+-17, cy+-16) =================
+def cloud(cx, cy, c=1, g=0):
+    disc(cx - 9, cy + 3, 5 + g, c)
+    disc(cx - 1, cy - 2, 8 + g, c)
+    disc(cx + 9, cy + 2, 6 + g, c)
+    oled.fill_rect(cx - 9, cy + 3 - g, 19, 6 + 2 * g, c)
+
+
+def cloud_o(cx, cy):
+    cloud(cx, cy, 0, 2)          # dark outline so it sits in front of other shapes
+    cloud(cx, cy, 1, 0)
+
+
+def sun(cx, cy, now, r=7, r0=10, r1=14):
+    disc(cx, cy, r)
+    a0 = now / 1500
+    for i in range(8):
+        a = a0 + i * 0.7854
+        ca, sa = math.cos(a), math.sin(a)
+        oled.line(int(cx + ca * r0), int(cy + sa * r0),
+                  int(cx + ca * r1), int(cy + sa * r1), 1)
+
+
+def moon(cx, cy, now):
+    disc(cx, cy, 10)
+    disc(cx + 6, cy - 4, 9, 0)
+    for i, (dx, dy) in enumerate(((10, -12), (14, 2), (4, 12))):
+        if (now // 400 + i) % 3:
+            oled.pixel(cx + dx, cy + dy, 1)
+
+
+def draw_icon(kind, cx, cy, now, night=False):
+    if kind == "sun":
+        if night:
+            moon(cx, cy, now)
+        else:
+            sun(cx, cy, now)
+    elif kind == "part":
+        if night:
+            disc(cx + 6, cy - 7, 7)
+            disc(cx + 9, cy - 9, 6, 0)
+        else:
+            sun(cx + 6, cy - 7, now, 5, 8, 11)
+        cloud_o(cx - 2, cy + 5)
+    elif kind == "cloud":
+        cloud_o(cx, cy)
+    elif kind == "fog":
+        for i in range(4):
+            off = ((now // 200 + i * 3) % 8) - 4
+            oled.hline(cx - 13 + off + (i % 2) * 4, cy - 12 + i * 8, 26, 1)
+    elif kind == "rain":
+        cloud_o(cx, cy - 6)
+        t = now // 70
+        for i in range(4):
+            x = cx - 11 + i * 7
+            y = cy + 5 + (t + i * 3) % 9
+            oled.line(x, y, x - 2, y + 3, 1)
+    elif kind == "snow":
+        cloud_o(cx, cy - 6)
+        t = now // 120
+        for i in range(4):
+            x = cx - 10 + i * 7 + (t + i) % 3 - 1
+            y = cy + 6 + (t + i * 4) % 10
+            oled.fill_rect(x, y, 2, 2, 1)
+    else:  # storm
+        cloud_o(cx, cy - 7)
+        if (now // 250) % 3:
+            for o in (0, 1):
+                oled.line(cx + 3 + o, cy + 2, cx - 3 + o, cy + 9, 1)
+                oled.line(cx - 3 + o, cy + 9, cx + 2 + o, cy + 9, 1)
+                oled.line(cx + 2 + o, cy + 9, cx - 3 + o, cy + 16, 1)
+
+
+# ================= SCREENS =================
+def draw_warmup(now, start):
+    oled.fill(0)
+    oled.text("SCD4x", 44, 6)
+    oled.text("warming up", 24, 18)
+    oled.rect(4, 36, 120, 10, 1)
+    t = (now // 8) % 200
+    x = t if t < 100 else 200 - t
+    oled.fill_rect(6 + x, 38, 16, 6, 1)
+    oled.text("waiting {}s".format(ticks_diff(now, start) // 1000), 16, 54)
+
+
+bme_fb = None
+
+
+def draw_fallback(now, age):
+    oled.fill(0)
+    title_bar("CO2 OFFLINE")
+    if bme_fb:
+        t, p, h = bme_fb
+        rh = "{:.0f}%".format(h)
+        big("{:.1f}C".format(t), 0, 15, 2)
+        oled.text(rh, 128 - 8 * len(rh), 15)
+        oled.text("P {:.0f} hPa".format(p), 0, 34)
+    else:
+        oled.text("BME280 no data", 0, 20)
+    if co2 is not None:
+        oled.text("Last {}ppm {}m".format(co2, min(age // 60000, 99)), 0, 44)
+    ctext("Press power wire" if (now // 1500) % 2 else "Retrying...", 55)
+
+
+bar_w = 0.0
+hist = []
+
+
+wifi_bars = 0
+
+
+def draw_wifi(x, y, bars):
+    if not wifi_was:
+        oled.line(x, y, x + 8, y + 7, 1)               # no connection: small cross
+        oled.line(x, y + 7, x + 8, y, 1)
+        return
+    for i in range(4):
+        h = 2 + 2 * i
+        if i < bars:
+            oled.fill_rect(x + i * 3, y + 8 - h, 2, h, 1)
+        else:
+            oled.pixel(x + i * 3, y + 7, 1)
+
+
+def icon_temp(x, y):
+    oled.rect(x + 2, y, 3, 5, 1)
+    oled.fill_rect(x + 1, y + 4, 5, 4, 1)
+    oled.fill_rect(x + 3, y + 2, 1, 3, 1)
+
+
+def icon_drop(x, y):
+    oled.line(x + 3, y, x + 1, y + 3, 1)
+    oled.line(x + 3, y, x + 5, y + 3, 1)
+    disc(x + 3, y + 4, 3)
+
+
+def icon_gauge(x, y):
+    disc(x + 3, y + 4, 3)
+    oled.line(x + 3, y + 4, x + 5, y + 2, 0)
+
+
+def draw_run(now, co2, temp, hum, pres, age):
+    global bar_w
+    oled.fill(0)
+
+    # ---- header: time | date | sample pulse | Wi-Fi ----
+    lt = local_tuple()
+    if lt:
+        oled.text("{:02d}{}{:02d}".format(lt[3], ":" if lt[5] % 2 == 0 else " ", lt[4]), 0, 0)
+        oled.text("{} {}".format(DAYS[lt[6]], lt[2]), 48, 0)
+    else:
+        oled.text("--:--", 0, 0)
+    if age < 450:
+        s = 2 + age // 75
+        oled.rect(102 - s // 2, 4 - s // 2, s, s, 1)
+    else:
+        oled.fill_rect(101, 3, 3, 3, 1)
+    if USE_WIFI:
+        draw_wifi(115, 0, wifi_bars)
+    oled.hline(0, 9, 128, 1)
+
+    # ---- big CO2 value ----
+    big_num(str(min(co2, 9999)), 0, 13)
+
+    # ---- temperature / humidity / pressure ----
+    t = "{:.1f}C".format(temp)
+    if len(t) > 5:
+        t = "{:.0f}C".format(temp)
+    icon_temp(78, 12)
+    oled.text(t, 87, 12)
+    icon_drop(78, 22)
+    oled.text("{:.0f}%".format(hum), 87, 22)
+    icon_gauge(78, 32)
+    oled.text("{:.0f}".format(pres) if pres else "--", 87, 32)
+
+    # ---- unit + trend (about the last minute) ----
+    oled.text("ppm", 0, 38)
+    if len(hist) >= 12:
+        d = max(-999, min(999, co2 - hist[0]))
+        if d >= TREND_PPM:
+            for r in range(5):
+                oled.hline(34 - r, 39 + r, 2 * r + 1, 1)
+        elif d <= -TREND_PPM:
+            for r in range(5):
+                oled.hline(30 + r, 39 + r, 9 - 2 * r, 1)
+        else:
+            oled.fill_rect(30, 41, 9, 2, 1)
+        oled.text(("+" if d > 0 else "") + str(d), 44, 38)
+
+    # ---- eased CO2 bar (400..2000 ppm), notches at 800 / 1200 ----
+    target = max(0, min(122, (co2 - 400) * 122 // 1600))
+    bar_w += (target - bar_w) * 0.25
+    w = int(bar_w)
+    oled.hline(2, 47, 124, 1)
+    oled.hline(2, 54, 124, 1)
+    oled.vline(0, 49, 4, 1)
+    oled.vline(127, 49, 4, 1)
+    for x in (1, 126):
+        oled.pixel(x, 48, 1)
+        oled.pixel(x, 53, 1)
+    oled.fill_rect(3, 49, w, 4, 1)
+    for lim in (CO2_OK, CO2_HIGH):
+        x = 3 + (lim - 400) * 122 // 1600
+        oled.vline(x, 49, 4, 0 if x < 3 + w else 1)
+
+    # ---- status word ----
+    if co2 < CO2_OK:
+        msg = "Fresh air"
+    elif co2 < CO2_HIGH:
+        msg = "OK"
+    elif co2 < CO2_BAD:
+        msg = "Stuffy"
+    elif co2 < CO2_UNSAFE:
+        msg = "Very stuffy"
+    else:
+        msg = "UNSAFE! AIR OUT"
+    if co2 < CO2_HIGH or (now // 400) % 2:
+        ctext(msg, 56)
+
+
+graph = array("H")
+
+
+def graph_add(ppm):
+    global graph
+    graph.append(min(ppm, 65535))
+    if len(graph) > 120:
+        graph = graph[-120:]
+
+
+def draw_graph():
+    oled.fill(0)
+    title_bar("CO2 3h", "{}ppm".format(co2))
+    top = 1200
+    while top < max(graph):
+        top += 400 if top < 2000 else 1000
+    y0, h = 62, 48                                      # baseline = 400 ppm
+    for lim in (CO2_OK, CO2_HIGH, CO2_BAD, CO2_UNSAFE):
+        if lim <= top:
+            y = y0 - (lim - 400) * h // (top - 400)
+            for x in range(0, 128, 4):
+                oled.pixel(x, y, 1)
+    x = 128 - len(graph)
+    prev = None
+    for v in graph:
+        y = y0 - max(0, min(h, (v - 400) * h // (top - 400)))
+        for yy in range(y + 2 + (x + y) % 2, 64, 2):    # checkered fill under the line
+            oled.pixel(x, yy, 1)
+        oled.line(x, y, x, y if prev is None else prev, 1)
+        prev = y
+        x += 1
+    peak = "max {}".format(max(graph))
+    oled.fill_rect(0, 13, 8 * len(peak) + 2, 9, 0)
+    oled.text(peak, 0, 13)
+
+
+def draw_night(state):
+    oled.fill(0)
+    ctext(tstr(), 20)
+    ctext("{} ppm".format(co2) if state == RUN else "CO2 offline", 36)
+
+
+def draw_weather(now):
+    kind, label = classify(wx["code"])
+    oled.fill(0)
+    draw_icon(kind, 20, 16, now, wx["night"])
+    t = "{}*".format(int(round(wx["temp"])))
+    big_num(t, 44 + (84 - num_w(t)) // 2, 5)
+    ctext(label, 35)
+    oled.hline(0, 45, 128, 1)
+    ctext("Rain chance {}%".format(wx["pmax"]), 47)
+    ctext("UV max {} {}".format(wx["uv"], uv_label(wx["uv"])), 56)
+
+
+def draw_rain(now):
+    r = rain_soon(now)
+    if r is None:
+        draw_weather(now)
+        return
+    mins = r["start"] * 60 - local_min(now)
+    oled.fill(0)
+    if (now // 600) % 2:
+        oled.fill_rect(0, 0, 128, 12, 1)
+        oled.text("RAIN WARNING", 16, 2, 0)
+    else:
+        oled.rect(0, 0, 128, 12, 1)
+        oled.text("RAIN WARNING", 16, 2, 1)
+    draw_icon("rain", 22, 38, now)
+    if mins <= 0:
+        big("NOW", 46, 18, 2)
+        line2 = "till {:02d}:00".format(r["end"]) if r["end"] < 24 else "till late"
+    else:
+        big_num("{:02d}:00".format(r["start"]), 46, 14)
+        line2 = ("in {}min".format(mins) if mins < 60
+                 else "in {}h{:02d}m".format(mins // 60, mins % 60))
+    oled.text("{}% chance".format(r["peak"]), 46, 38)
+    oled.text(line2, 46, 50)
+
+
+def draw_news(now, idx):
+    if not news:
+        return
+    idx %= len(news)
+    oled.fill(0)
+    title_bar("NEWS", "{}/{}".format(idx + 1, len(news)))
+    n = ticks_diff(now, page_t0) // 25                # typewriter effect
+    for k, ln in enumerate(wrap(news[idx])):
+        if n <= 0:
+            break
+        oled.text(ln[:n], 0, 14 + k * 8)
+        n -= len(ln)
+
+
+def draw_ticker(now, idx):
+    idx %= len(TICKER_PAGES)
+    title, rows = TICKER_PAGES[idx]
+    oled.fill(0)
+    title_bar(title, "{}/{}".format(idx + 1, len(TICKER_PAGES)))
+    shown = ticks_diff(now, page_t0) // 150 + 1            # rows appear one after another
+    for i, (name, sym, _f) in enumerate(rows):
+        if i >= shown:
+            break
+        y = 14 + i * 12
+        oled.text(name, 0, y)
+        q = quotes.get(sym)
+        if not q:
+            oled.text("--", 72, y)
+            continue
+        price, pct = q
+        s = fmt_price(price)
+        oled.text(s, 92 - 8 * len(s), y)
+        v = fmt_pct(pct)
+        x = 94 + (34 - 8 * len(v)) // 2
+        if pct >= 0:                                       # gain: filled box, loss: outlined box
+            oled.fill_rect(94, y - 1, 34, 10, 1)
+            oled.text(v, x, y, 0)
+        else:
+            oled.rect(94, y - 1, 34, 10, 1)
+            oled.text(v, x, y, 1)
+
+
+# ================= FESTIVE: HOLIDAYS + SNOW =================
+def easter(y):
+    """Gregorian Easter Sunday -> (month, day)."""
+    a, b, c = y % 19, y // 100, y % 100
+    d, e = b // 4, b % 4
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = c // 4, c % 4
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    n = h + l - 7 * m + 114
+    return n // 31, n % 31 + 1
+
+
+def dn(y, m, d):
+    return _t.mktime((y, m, d, 12, 0, 0, 0, 0)) // 86400          # day number
+
+
+def weekday(y, m, d):
+    return _t.localtime(_t.mktime((y, m, d, 12, 0, 0, 0, 0)))[6]   # Mon=0 .. Sun=6
+
+
+def theme_for(y, m, d):
+    """Holiday theme for a date -> (name, arg). arg = candles for advent."""
+    if m == 12 and 24 <= d <= 26:
+        return "xmas", 0
+    if (m == 12 and d >= 27) or (m == 1 and d <= 5):
+        return "yule", 0
+    if m == 1 and d == 6:
+        return "epiphany", 0
+    t = dn(y, m, d)
+    if m in (11, 12):
+        x24 = dn(y, 12, 24)
+        adv1 = x24 - (weekday(y, 12, 24) + 1) % 7 - 21               # first Advent Sunday
+        if adv1 <= t < x24:
+            return "advent", min(4, (t - adv1) // 7 + 1)
+    if 3 <= m <= 6:
+        em, ed = easter(y)
+        off = t - dn(y, em, ed)
+        for o, name in ((-7, "palm"), (-2, "goodfri"), (0, "easter"), (1, "eggs"),
+                        (39, "ascension"), (49, "pentecost"), (50, "pentecost")):
+            if off == o:
+                return name, 0
+    return None, 0
+
+
+_th_key = None
+_th_val = (None, 0)
+SNOW = {"xmas": 30, "yule": 14, "advent": 10}      # flakes on screen per theme
+
+
+def theme_now():
+    global _th_key, _th_val
+    if not FESTIVE:
+        return None, 0
+    if FESTIVE_TEST:
+        if FESTIVE_TEST[-1].isdigit():
+            return FESTIVE_TEST[:-1], int(FESTIVE_TEST[-1])
+        return FESTIVE_TEST, 0
+    lt = local_tuple()
+    if not lt:
+        return None, 0
+    key = (lt[0], lt[1], lt[2])
+    if key != _th_key:
+        _th_key, _th_val = key, theme_for(*key)
+    return _th_val
+
+
+flakes = []
+
+
+def draw_snow(dens):
+    """Falling snow, drawn only on empty pixels so it never hides text."""
+    while len(flakes) > dens:
+        flakes.pop()
+    while len(flakes) < dens:
+        flakes.append([random.randrange(128), random.randrange(640),
+                       random.randrange(3, 9), random.randrange(63)])
+    for f in flakes:
+        f[1] += f[2]
+        f[3] += 0.12
+        if f[1] >= 640:
+            f[0], f[1], f[2] = random.randrange(128), 0, random.randrange(3, 9)
+        x = f[0] + int(2 * math.sin(f[3]))
+        y = f[1] // 10
+        if 0 <= x < 128 and oled.pixel(x, y) == 0:
+            oled.pixel(x, y, 1)
+
+
+shown_key = None
+last_buf = bytearray(1024)
+old_buf = None
+slide_t = 0
+
+
+def slide(now, key):
+    """Push the old page out to the left while the new one comes in."""
+    global shown_key, old_buf, slide_t
+    if key != shown_key:
+        if SLIDE_MS and shown_key is not None and not night:
+            old_buf = bytes(last_buf)
+            slide_t = now
+        shown_key = key
+    if old_buf is None:
+        last_buf[:] = oled.buffer
+        return
+    off = ticks_diff(now, slide_t) * 128 // SLIDE_MS
+    if night or not 0 <= off < 128:
+        old_buf = None
+        last_buf[:] = oled.buffer
+        return
+    for r in range(0, 1024, 128):
+        oled.buffer[r:r + 128] = old_buf[r + off:r + 128] + oled.buffer[r:r + off]
+
+
+def present(now, key):
+    """Overlay effects, then push the frame to the display."""
+    n = 0 if night else SNOW.get(theme_now()[0], 0)
+    if n:
+        draw_snow(n)
+    elif flakes:
+        del flakes[:]
+    slide(now, key)
+    oled.show()
+
+
+def tstr():
+    lt = local_tuple()
+    return "{:02d}:{:02d}".format(lt[3], lt[4]) if lt else "--:--"
+
+
+def star4(cx, cy, r):
+    """4-point sparkle star."""
+    for dy in range(-r, r + 1):
+        half = (r - abs(dy)) * 3 // r
+        oled.hline(cx - half, cy + dy, 2 * half + 1, 1)
+    for dx in range(-r, r + 1):
+        half = (r - abs(dx)) * 3 // r
+        oled.vline(cx + dx, cy - half, 2 * half + 1, 1)
+
+
+TREE_LIGHTS = ((0, 19), (-3, 28), (3, 27), (-5, 37), (0, 35), (5, 38),
+               (-10, 43), (-3, 42), (5, 44), (11, 43))
+
+
+def draw_tree(now, th):
+    ctext("Merry Christmas" if th == "xmas" else "Happy Holidays", 0)
+    star4(64, 12, 5 if (now // 400) % 4 else 3)
+    for y0, h, hw in ((15, 11, 7), (24, 12, 11), (33, 13, 15)):
+        for r in range(h):
+            half = 1 + r * hw // (h - 1)
+            oled.hline(64 - half, y0 + r, 2 * half + 1, 1)
+    oled.fill_rect(61, 46, 7, 5, 1)
+    for i, (dx, y) in enumerate(TREE_LIGHTS):                # blinking lights
+        if (now // 350 + i * 2) % 4 < 2:
+            oled.fill_rect(64 + dx, y, 2, 2, 0)
+    ctext(tstr(), 56)
+
+
+def draw_wreath(now, n):
+    n = max(1, min(4, n))
+    ctext(("1st", "2nd", "3rd", "4th")[n - 1] + " Advent", 0)
+    disc(64, 44, 17)
+    disc(64, 44, 11, 0)
+    for i, dx in enumerate((-12, -4, 4, 12)):
+        x = 64 + dx
+        yb = 44 - int((289 - dx * dx) ** 0.5) + 3            # candle base on the ring
+        oled.fill_rect(x - 2, yb - 11, 5, 10, 0)
+        oled.fill_rect(x - 1, yb - 10, 3, 10, 1)
+        if i < n:                                            # lit candle with flicker
+            top = yb - 10
+            oled.fill_rect(x - 1, top - 3, 3, 2, 1)
+            oled.pixel(x, top - 4, 1)
+            if (now // 90 + i * 3) % 3:
+                oled.pixel(x, top - 5, 1)
+            oled.pixel(x + 3, top - 4 + (now // 120 + i) % 3, 1)
+    oled.text(tstr(), 0, 30)
+    lt = local_tuple()
+    if lt:
+        days = dn(lt[0], 12, 25) - dn(lt[0], lt[1], lt[2])
+        oled.text("Xmas", 90, 26)
+        oled.text("in", 90, 36)
+        oled.text("{}d".format(days), 90, 46)
+
+
+def draw_epiphany(now):
+    r = 17 + int(2.5 * math.sin(now / 350))
+    star4(64, 30, r)
+    for i in range(4):                                       # diagonal rays
+        a = 0.785 + i * 1.571
+        oled.line(int(64 + math.cos(a) * 7), int(30 + math.sin(a) * 7),
+                  int(64 + math.cos(a) * 15), int(30 + math.sin(a) * 15), 1)
+    for i, (x, y) in enumerate(((14, 20), (30, 46), (100, 18), (112, 42),
+                                (20, 36), (96, 48), (44, 14), (84, 12))):
+        ph = (now // 250 + i) % 3
+        if ph == 0:
+            star4(x, y, 3)
+        elif ph == 1:
+            oled.pixel(x, y, 1)
+    ctext("Epiphany", 56)
+
+
+def draw_palm(now):
+    oled.line(64, 52, 64, 10, 1)
+    for i in range(7):
+        y = 50 - i * 5
+        ln = max(6, 26 - i * 3)
+        sw = int(2 * math.sin(now / 500 + i * 0.6))
+        for sd in (-1, 1):
+            oled.line(64, y, 64 + sd * ln, y - ln // 2 + sw, 1)
+            oled.line(64, y + 1, 64 + sd * ln, y - ln // 2 + sw + 1, 1)
+    ctext("Palm Sunday", 56)
+
+
+def draw_goodfriday(now):
+    oled.fill_rect(61, 5, 6, 46, 1)
+    oled.fill_rect(49, 16, 30, 6, 1)
+    for x in range(0, 128, 4):
+        oled.pixel(x, 51, 1)
+    ctext("Good Friday", 56)
+
+
+def draw_easter(now):
+    p = min(100, (now // 60) % 140)                          # sun rises behind the cross, then holds
+    cy = 62 - p * 36 // 100
+    sun(64, cy, now, 15, 18, 26)
+    oled.fill_rect(0, 52, 128, 12, 0)                        # horizon hides the lower sun
+    oled.hline(0, 52, 128, 1)
+    oled.fill_rect(60, 4, 9, 48, 0)                          # dark outline so the cross stands out
+    oled.fill_rect(50, 14, 29, 9, 0)
+    oled.fill_rect(62, 6, 5, 46, 1)
+    oled.fill_rect(52, 16, 25, 5, 1)
+    ctext("Happy Easter", 56)
+
+
+def egg(cx, cy, w, h, pat):
+    for dy in range(-h, h + 1):
+        f = dy / h
+        half = int(w * math.sqrt(max(0, 1 - f * f)) * (1 + 0.18 * f))
+        oled.hline(cx - half, cy + dy, 2 * half + 1, 1)
+        if pat == 0 and dy % 7 == 0:
+            oled.hline(cx - half, cy + dy, 2 * half + 1, 0)
+        elif pat == 1 and dy % 4 == 0:
+            for xx in range(-half, half + 1, 2):
+                oled.pixel(cx + xx, cy + dy, 0)
+        elif pat == 2:
+            for xx in range(-half, half + 1):
+                if (xx + dy) % 6 == 0:
+                    oled.pixel(cx + xx, cy + dy, 0)
+
+
+def draw_eggs(now):
+    for i, cx in enumerate((24, 64, 104)):
+        off = int(abs(math.sin(now / 400 + i * 1.3)) * 8)
+        egg(cx, 36 - off, 10, 14, i)
+        oled.hline(cx - 6 + off // 2, 52, 12 - off, 1)      # shadow shrinks as it jumps
+    ctext("Easter Monday", 56)
+
+
+def draw_ascension(now):
+    for i in range(9):                                       # light rays fanning out
+        a = 0.44 + i * 0.284
+        ln = 26 + 3 * ((now // 150 + i) % 2)
+        oled.line(int(64 + math.cos(a) * 14), int(18 + math.sin(a) * 14),
+                  int(64 + math.cos(a) * ln), int(18 + math.sin(a) * ln), 1)
+    cloud_o(64, 16)
+    for i in range(8):                                       # dots rising to the cloud
+        x = 22 + i * 12
+        y = 52 - (now // 50 + i * 9) % 30
+        oled.fill_rect(x, y, 2, 2, 1)
+    ctext("Ascension Day", 56)
+
+
+def flame(cx, base, h, w, now, seed, c):
+    """Flame: round bulb at the bottom, tapering to a wavy tip."""
+    for r in range(h):
+        p = r / h
+        if p < 0.3:
+            half = w * math.sqrt(max(0, 1 - ((p - 0.3) / 0.3) ** 2))
+        else:
+            half = w * (1 - (p - 0.3) / 0.7) ** 1.3
+        sway = int(3 * p * math.sin(now / 170 + seed + p * 3))
+        oled.hline(cx + sway - int(half), base - r, 2 * int(half) + 1, c)
+
+
+def draw_pentecost(now):
+    for i, (cx, bh) in enumerate(((36, 28), (64, 36), (92, 28))):
+        h = bh + int(3 * math.sin(now / 130 + i * 2))
+        flame(cx, 50, h, 10, now, i * 2, 1)
+        flame(cx, 47, h * 55 // 100, 4, now, i * 2, 0)
+    for i in range(6):                                       # sparks
+        x = 24 + i * 16 + int(2 * math.sin(now / 200 + i))
+        oled.pixel(x, 50 - (now // 40 + i * 13) % 45, 1)
+    ctext("Pentecost", 56)
+
+
+def draw_fest(now):
+    th, n = theme_now()
+    oled.fill(0)
+    if th in ("xmas", "yule"):
+        draw_tree(now, th)
+    elif th == "advent":
+        draw_wreath(now, n)
+    elif th == "epiphany":
+        draw_epiphany(now)
+    elif th == "palm":
+        draw_palm(now)
+    elif th == "goodfri":
+        draw_goodfriday(now)
+    elif th == "easter":
+        draw_easter(now)
+    elif th == "eggs":
+        draw_eggs(now)
+    elif th == "ascension":
+        draw_ascension(now)
+    elif th == "pentecost":
+        draw_pentecost(now)
+
+
+def draw_boot(msg):
+    oled.fill(0)
+    ctext("Starting", 20)
+    ctext(msg, 34)
+    oled.show()
+
+
+# ================= STARTUP =================
+NAMES = ("WARMUP", "RUN", "ERROR")
+log("BOOT", "Wi-Fi", "on" if USE_WIFI else "OFF", "| soft pressure",
+    "on" if SOFT_PRESSURE else "OFF", "| heap", gc.mem_free())
+if BOOT_MELODY:
+    boot_melody()
+if USE_WIFI and not NETS:
+    log("WIFI", "no network configured -> Wi-Fi off")
+    USE_WIFI = False
+if USE_WIFI:
+    try:
+        wlan.active(True)
+        if WIFI_TXPOWER:
+            try:
+                wlan.config(txpower=WIFI_TXPOWER)
+                log("WIFI", "TX power limited to", WIFI_TXPOWER, "dBm")
+            except Exception as e:
+                log("WIFI", "could not set TX power:", e)
+        wifi_connect()                    # returns right away, connection finishes in the background
+    except OSError as e:
+        log("WIFI", "connect error:", e)
+log("BOOT", "tickers via", "Finnhub (Yahoo fallback)" if FINNHUB_KEY else "Yahoo only (no Finnhub key)")
+
+if USE_WIFI:
+    # let the radio finish its scan / connect / DHCP burst BEFORE the sensor starts measuring
+    safe(draw_boot, "Wi-Fi...")
+    t_w = ticks_ms()
+    while not wlan.isconnected() and ticks_diff(ticks_ms(), t_w) < 10000:
+        sleep_ms(100)
+    log("BOOT", "Wi-Fi", "up" if wlan.isconnected() else "NOT up", "after", ticks_diff(ticks_ms(), t_w), "ms")
+    sleep(1)
+restart()
+
+co2 = temp = hum = pres = None
+try:
+    pres = read_bme()[1]                  # so the first CO2 sample is already corrected
+except (OSError, ValueError) as e:
+    log("BME280", "initial read failed:", e)
+inverted = False
+last_poll = last_frame = 0
+start = last_sample = last_restart = ticks_ms()
+next_wx = next_news = next_clock = last_bme = ticks_ms()
+next_tick = ticks_add(ticks_ms(), 30000)
+next_status = ticks_add(ticks_ms(), STATUS_EVERY_MS)
+next_rssi = graph_t = ticks_ms()
+page, arg, page_t0 = P_CO2, 0, ticks_ms()
+queue = []
+cycles = 0
+prev_state = WARMUP
+prev_theme = (None, 0)
+outage_t0 = None
+t_scd_err = ticks_add(ticks_ms(), -10000)
+btn_was = False
+last_btn_poll = ticks_ms()
+
+# ================= MAIN LOOP =================
+while True:
+    now = ticks_ms()
+    sampled = False
+
+    # ----- CO2 / BME280 -----
+    if ticks_diff(now, last_poll) >= 1000:
+        last_poll = now
+        try:
+            if scd.data_ready:
+                c, t_s, h_s = scd.measurement
+                gap = ticks_diff(now, last_sample)
+                co2_raw = int(c)
+                co2, temp, hum = co2_raw, t_s, h_s
+                last_sample = last_restart = now
+                sampled = True
+                stats["samples"] += 1
+                if outage_t0 is not None:
+                    log("SCD4x", "RECOVERED after {:.1f}s without data".format(
+                        ticks_diff(now, outage_t0) / 1000))
+                    outage_t0 = None
+                try:
+                    t_b, p_b, h_b = read_bme()
+                    t_bme = ticks_ms()
+                    temp = W_SCD * t_s + (1 - W_SCD) * t_b
+                    hum = W_SCD * h_s + (1 - W_SCD) * h_b
+                    pres = p_b
+                except (OSError, ValueError) as e:
+                    stats["bme_err"] += 1
+                    log("BME280", "read failed:", type(e).__name__, e)
+                if SOFT_PRESSURE and pres and 700 <= pres <= 1200:
+                    co2 = int(round(co2_raw * 1013.25 / pres))   # last known pressure if BME failed
+                hist.append(co2)
+                if len(hist) > 12:
+                    hist.pop(0)
+                log("CO2", "{} ppm (raw {}) | T {:.1f} C | RH {:.0f} % | P {} | gap {:.1f}s".format(
+                    co2, co2_raw, temp, hum, "{:.1f} hPa".format(pres) if pres else "--", gap / 1000))
+
+                alarm_update(co2, now)
+                if not graph or ticks_diff(now, graph_t) >= GRAPH_STEP_MS:
+                    graph_t = now
+                    graph_add(co2)
+        except Exception as e:
+            stats["scd_err"] += 1
+            if isinstance(e, ValueError):
+                stats["crc"] += 1
+            if ticks_diff(now, t_scd_err) > 5000:
+                t_scd_err = now
+                log("SCD4x", "ERROR {}: {} | fetch {} | BME {}".format(
+                    type(e).__name__, e, ago(t_fetch), ago(t_bme)))
+
+    # ----- stall watchdog (also fires when the bus keeps erroring) -----
+    if (not sampled and ticks_diff(now, last_sample) > STALL_MS
+            and ticks_diff(now, last_restart) > STALL_MS):
+        stats["stalls"] += 1
+        if outage_t0 is None:
+            outage_t0 = last_sample
+        info = probe_scd()
+        log("STALL", "no sample for {:.1f}s | {} | wifi {} | fetch {} | BME {} | heap {}".format(
+            ticks_diff(now, last_sample) / 1000, info,
+            "up" if wlan.isconnected() else "down",
+            ago(t_fetch), ago(t_bme), gc.mem_free()))
+        idle = "IDLE" in info
+        if idle:
+            stats["idle"] += 1
+        restart(idle)
+        last_restart = ticks_ms()
+
+    # ----- snooze button -----
+    if ticks_diff(now, last_btn_poll) >= BTN_POLL_MS:
+        last_btn_poll = now
+        pressed = alarm_on and (not snooze_btn.value() or bootsel_pressed())
+        if pressed and not btn_was:
+            alarm_snooze(now)
+        btn_was = pressed
+
+    # ----- Wi-Fi + online data (fetches right after a CO2 sample) -----
+    if USE_WIFI:
+        up = wlan.isconnected()
+        if up != wifi_was:
+            if up:
+                wifi_attempt = False
+                wifi_skip.clear()
+                log("WIFI", "connected to", NETS[wifi_idx][0], "| ip", wlan.ifconfig()[0], "| rssi", rssi())
+            else:
+                log("WIFI", "not connected, status", wlan.status())
+                if wifi_was:
+                    wifi_try = now
+            wifi_was = up
+        if not up:
+            if ticks_diff(now, wifi_try) > WIFI_RETRY_MS:
+                if wifi_attempt:                          # that attempt failed: try another network first
+                    wifi_skip[wifi_idx] = ticks_add(now, 90000)
+                    log("WIFI", NETS[wifi_idx][0], "failed, status", wlan.status())
+                try:
+                    wlan.disconnect()
+                except OSError:
+                    pass
+                wifi_connect()
+        elif (sampled or prev_state == ERROR) and ONLINE_FETCH:
+            if ticks_diff(now, next_clock) >= 0:
+                ok = run_fetch("clock", sync_clock)
+                next_clock = ticks_add(ticks_ms(), NTP_EVERY_MS if ok else 60000)
+            elif ticks_diff(now, next_wx) >= 0:
+                ok = run_fetch("weather", fetch_weather)
+                next_wx = ticks_add(ticks_ms(), WX_EVERY_MS if ok else 60000)
+            elif ticks_diff(now, next_news) >= 0:
+                ok = run_fetch("news", fetch_news)
+                next_news = ticks_add(ticks_ms(), NEWS_EVERY_MS if ok else 120000)
+            elif ticks_diff(now, next_tick) >= 0:
+                ok = run_fetch("ticker", fetch_ticker)
+                tgap = TICKER_FAST_MS if len(quotes) < len(TICKER_FLAT) else TICKER_EVERY_MS
+                next_tick = ticks_add(ticks_ms(), tgap if ok else 180000)
+
+    if USE_WIFI and ticks_diff(now, next_rssi) >= 0:
+        next_rssi = ticks_add(now, 5000)
+        r = rssi()
+        r = r if isinstance(r, int) else 0
+        wifi_bars = 4 if r > -60 else 3 if r > -70 else 2 if r > -80 else 1 if r < 0 else 0
+
+    # ----- state -----
+    age = ticks_diff(now, last_sample)
+    if age > ERROR_MS:
+        state = ERROR
+    elif co2 is None:
+        state = WARMUP
+    else:
+        state = RUN
+    if state != prev_state:
+        log("STATE", NAMES[prev_state], "->", NAMES[state])
+        prev_state = state
+
+    if state == ERROR and ticks_diff(now, last_bme) >= 2000:
+        last_bme = now
+        try:
+            bme_fb = read_bme()
+        except (OSError, ValueError) as e:
+            stats["bme_err"] += 1
+            log("BME280", "read failed:", type(e).__name__, e)
+            bme_fb = None
+
+    th = theme_now()
+    if th != prev_theme:
+        log("FEST", th[0] or "none", th[1] or "")
+        prev_theme = th
+
+    night = is_night(now) and not (alarm_on and state == RUN)
+    led_scale = NIGHT_LED if night else DAY_LED
+    want = NIGHT_OLED if night else DAY_OLED
+    if want != contrast:
+        contrast = want
+        safe(oled_brightness, want, night)
+
+    led_update(now, state, co2, age)
+
+    # ----- periodic status summary -----
+    if ticks_diff(now, next_status) >= 0:
+        next_status = ticks_add(now, STATUS_EVERY_MS)
+        log("STATUS", ("wifi {} rssi {} | samples {} stalls {} idle-resets {} restarts {} | "
+                       "scd_err {} (crc {}) bme_err {} oled_err {} | weather {}/{} news {}/{} | "
+                       "clock {}/{} | ticker {}/{} | heap {} | night {}").format(
+            "up" if wlan.isconnected() else "down", rssi(),
+            stats["samples"], stats["stalls"], stats["idle"], stats["restarts"],
+            stats["scd_err"], stats["crc"], stats["bme_err"], stats["oled_err"],
+            stats["weather_ok"], stats["weather_fail"], stats["news_ok"], stats["news_fail"],
+            stats["clock_ok"], stats["clock_fail"], stats["ticker_ok"], stats["ticker_fail"],
+            gc.mem_free(), night))
+
+    # ----- page rotation (only CO2 and its graph when air is bad) -----
+    bad_air = state == RUN and co2 >= CO2_HIGH
+    if state == WARMUP or alarm_on or (bad_air and page not in (P_CO2, P_GRAPH)):
+        page, arg, page_t0 = P_CO2, 0, now
+        del queue[:]
+    elif ticks_diff(now, page_t0) >= SHOW_MS[page]:
+        if page == P_CO2 and len(graph) >= 8:
+            queue.append((P_GRAPH, 0))
+        if page == P_CO2 and not bad_air:
+            cycles += 1
+            if theme_now()[0]:
+                queue.append((P_FEST, 0))
+            if rain_soon(now) if wx else None:
+                queue.append((P_RAIN, 0))
+            if wx:
+                queue.append((P_WX, 0))
+            if cycles % NEWS_EVERY_CYCLES == 0:
+                if news:
+                    queue.extend((P_NEWS, i) for i in range(len(news)))
+                for i, (_, rows) in enumerate(TICKER_PAGES):      # markets right after the news
+                    if any(r[1] in quotes for r in rows):
+                        queue.append((P_TICK, i))
+        if queue:
+            page, arg = queue.pop(0)
+        else:
+            page, arg = P_CO2, 0
+        page_t0 = now
+
+    # ----- draw -----
+    if ticks_diff(now, last_frame) >= (100 if old_buf is None else 20):
+        last_frame = now
+        if state == WARMUP:
+            safe(draw_warmup, now, start)
+        elif night:
+            safe(draw_night, state)
+        elif page == P_GRAPH:
+            safe(draw_graph)
+        elif page == P_WX:
+            safe(draw_weather, now)
+        elif page == P_RAIN:
+            safe(draw_rain, now)
+        elif page == P_FEST:
+            safe(draw_fest, now)
+        elif page == P_NEWS:
+            safe(draw_news, now, arg)
+        elif page == P_TICK:
+            safe(draw_ticker, now, arg)
+        elif state == RUN:
+            safe(draw_run, now, co2, temp, hum, pres, age)
+        else:
+            safe(draw_fallback, now, age)
+        safe(present, now, (state, page, arg))
+        inv = state == RUN and alarm_on and (now // 500) % 2 == 1
+        if inv != inverted:
+            safe(oled.invert, inv)
+            inverted = inv
+
+    sleep_ms(10)

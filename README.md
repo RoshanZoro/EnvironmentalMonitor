@@ -1,19 +1,26 @@
 
 # 🌿 Environmental Monitoring with SCD4x, BME280 & OLED Display
 
-![Python](https://img.shields.io/badge/Python-MicroPython-blue?logo=python) ![Platform](https://img.shields.io/badge/Platform-Raspberry%20Pi%20Pico-green?logo=raspberry-pi) ![License](https://img.shields.io/badge/License-MIT-yellow)
+![Python](https://img.shields.io/badge/Python-MicroPython-blue?logo=python) ![Platform](https://img.shields.io/badge/Platform-Raspberry%20Pi%20Pico%20W-green?logo=raspberry-pi) ![License](https://img.shields.io/badge/License-MIT-yellow)
 
-A MicroPython project for real-time monitoring of **CO₂, temperature, humidity, and pressure**. Data is collected from the **SCD4x CO₂ sensor** and **BME280 environmental sensor**, averaged for accuracy, and displayed on a **128x64 SSD1306 OLED** screen. Ideal for home, lab, or indoor air-quality monitoring.
+A MicroPython project that monitors **CO₂, temperature, humidity, and pressure** in a room. A Raspberry Pi Pico W reads an **SCD4x CO₂ sensor** and a **BME280**, and shows the values on a **128x64 SSD1306 OLED**. Over Wi-Fi it also shows the time, weather, news headlines and market prices. The repo includes a PCB and a 3D-printable housing.
+
+![Housing](case/housing-front.png)
 
 ---
 
 ## 🔹 Features
 
 - ✅ Measures CO₂ concentration, temperature, humidity, and atmospheric pressure.
-- ✅ Averages temperature and humidity readings from multiple sensors for improved accuracy.
-- ✅ OLED display for real-time visualization.
-- ✅ Warm-up countdown for sensor stabilization.
-- ✅ Easy to extend or integrate with logging or IoT platforms.
+- ✅ Averages temperature and humidity from both sensors, and corrects CO₂ for air pressure.
+- ✅ Shows a CO₂ bar, a trend arrow and a 3-hour graph.
+- ✅ Sounds the alarm only at 5000 ppm. Below that, a stuffy room only shows on the screen and the LED.
+- ✅ Snooze button that mutes the alarm for 10 minutes (BOOTSEL works too).
+- ✅ Night mode from 22:00 to 07:00 with a very dim screen that shows only the time and CO₂.
+- ✅ Clock, weather, rain warning, news and market prices over Wi-Fi.
+- ✅ Holiday screens and snow.
+- ✅ Restarts the CO₂ sensor when it stops responding, and keeps the clock and online pages running meanwhile.
+- ✅ Custom PCB and 3D-printable housing.
 
 ---
 
@@ -21,11 +28,16 @@ A MicroPython project for real-time monitoring of **CO₂, temperature, humidity
 
 | Component | Description |
 |-----------|-------------|
-| Raspberry Pi Pico | Microcontroller running MicroPython |
+| Raspberry Pi Pico W / WH | Microcontroller running MicroPython |
 | SCD4x CO₂ Sensor | Measures CO₂, temperature, and humidity |
 | BME280 Sensor | Measures temperature, humidity, and pressure |
 | SSD1306 OLED (128x64) | Displays live readings |
-| Jumper wires & breadboard | For prototyping |
+| 5 mm LED + 330 Ω resistor | Shows the air quality at a glance |
+| Passive buzzer + 100 Ω resistor | Alarm |
+| Push button (optional) | Snoozes the alarm |
+| Jumper wires & breadboard, or the PCB | For connecting the parts |
+
+> ⚠️ Note: An SCD40 is only specified up to 2000 ppm. Use an **SCD41** (up to 5000 ppm) if you want the alarm.
 
 ---
 
@@ -37,6 +49,9 @@ A MicroPython project for real-time monitoring of **CO₂, temperature, humidity
 | SCD4x (I2C0)       | SDA → GP0, SCL → GP1                     |
 | BME280 (I2C0)      | SDA → GP0, SCL → GP1                     |
 | OLED (SoftI2C)     | SDA → GP8, SCL → GP9                     |
+| LED                | GP19 → 330 Ω → LED → GND                 |
+| Buzzer             | GP20 → 100 Ω → buzzer → GND              |
+| Snooze button      | GP22 → button → GND                      |
 
 
 
@@ -45,48 +60,85 @@ A MicroPython project for real-time monitoring of **CO₂, temperature, humidity
 
 ---
 
+## 🧩 PCB
+
+![PCB](pcb/board-top.png)
+
+The board is 80 x 40 mm with two layers. The screen, LED, buzzer, button and CO₂ sensor go on the front, the Pico and BME280 on the back. A slot in the board keeps the Pico's heat away from the sensors.
+
+To order it at JLCPCB with the small parts already soldered:
+
+1. Upload `pcb/co2-monitor-gerbers.zip`.
+2. Turn on assembly for the top side.
+3. Add `pcb/jlc-bom.csv` and `pcb/jlc-cpl.csv`.
+
+The steps for soldering the rest are in [ASSEMBLY.md](ASSEMBLY.md). Follow their order, because some parts cover the solder joints of others.
+
+> ⚠️ Note: This board has not been built yet. Sensor modules come in different sizes, so measure yours before ordering:
+
+| Part | Maximum size | Pin order, sensor or screen facing you |
+|------|--------------|-----------|
+| SCD4x module | 24 mm wide, 25 mm tall | GND, VCC, SCL, SDA |
+| BME280 module | 15 mm wide, 15.5 mm tall | VIN, GND, SCL, SDA |
+| OLED module | 27.3 x 27.3 mm | GND, VCC, SCL, SDA |
+| Buzzer | 12 mm across, 10.5 mm tall | |
+
+---
+
+## 🏠 Housing
+
+![Exploded view](case/housing-exploded.png)
+
+The housing is 85 x 45 x 25 mm and has four printed parts: `front.stl`, `back.stl`, `button.stl` and `spacer.stl` in the `case` folder. The spacer holds the screen at the right height. Four M2.5 x 12 mm screws close it. An inner wall passes through the slot in the PCB, so the sensors have their own ventilated chamber.
+
+Like the PCB, it has not been printed yet. The STEP files are included, and `case/case.py` builds everything from the sizes in `dims.py`.
+
+---
+
 ## 🛠️ Software Requirements
 
-- **MicroPython** firmware installed on the board ([Download here](https://micropython.org/download/rp2-pico/))
-- MicroPython libraries:
-  - `scd4x.py` – SCD4x CO₂ sensor driver
-  - `bme280.py` – BME280 sensor driver
-  - `ssd1306.py` – OLED driver
+- **MicroPython** firmware for the Pico W installed on the board ([Download here](https://micropython.org/download/RPI_PICO_W/)). Tested with version 1.26.1.
+- Python on your computer with `mpremote` and `mpy-cross`
+- MicroPython libraries, included in `drivers`:
+  - `scd4x.py`: SCD4x CO₂ sensor driver
+  - `bme280.py`: BME280 sensor driver
+  - `ssd1306.py`: OLED driver
 
 ---
 
 ## 💾 Installation
 
-1. Install MicroPython on your Raspberry Pi Pico.
-2. Upload the project files and dependencies to your Pico (via **Thonny** or **mpremote**):
+1. Install MicroPython on your Raspberry Pi Pico W.
+2. Connect the sensors and OLED as described in the wiring section.
+3. Copy `config.example.py` to `config.py` and fill in your Wi-Fi, your location and, if you want, a free [Finnhub](https://finnhub.io/register) key. Git ignores `config.py`, so your passwords stay on your computer.
+4. Install the tools and upload everything to the Pico:
 ```
 
-main.py
-scd4x.py
-bme280.py
-ssd1306.py
+pip install mpremote mpy-cross==1.26.1.post2
+python install.py
 
 ```
-3. Connect the sensors and OLED as described in the wiring section.
-4. Run the `main.py` script.
+5. The monitor starts by itself, now and every time it gets power.
+
+`install.py` compiles `co2.py` on your computer first. Compiling it on the Pico fragments the memory, and HTTPS requests then fail. The `mpy-cross` version has to match your MicroPython version.
 
 ---
 
 ## 🔄 Usage
 
-1. **Power On:** The OLED shows a warm-up countdown for the SCD4x sensor (~30 seconds).  
-2. **Measurement Display:** Once the sensors are ready, the OLED displays:
+1. **Power On:** The OLED shows a warm-up screen until the SCD4x gives its first reading.
+2. **Measurement Display:** Once the sensors are ready, the OLED shows the CO₂ value with temperature, humidity and pressure. The other pages take turns in between. When the air gets worse than 1200 ppm, only the CO₂ page and its graph stay.
 
-```
+| CO₂ | Screen | LED | Sound |
+|-----|--------|-----|-------|
+| below 800 ppm | Fresh air | Short flash at every reading | None |
+| 800 to 1200 ppm | OK | Slow fade | None |
+| 1200 to 2000 ppm | Stuffy | Blinks | None |
+| 2000 to 5000 ppm | Very stuffy | Blinks | None |
+| 5000 ppm and up | UNSAFE! AIR OUT | Blinks fast | Loud alarm every 8 seconds |
 
-Temp: 22.5°C
-Humid: 45%
-CO2: 420 ppm
-Pres: 1013 hPa
-
-````
-
-3. The data refreshes every **5 seconds** automatically.
+3. The CO₂ reading refreshes every **5 seconds** automatically.
+4. The alarm needs three high readings in a row, so breathing on the sensor does not set it off. It stops below 4500 ppm. Press the button to mute it for 10 minutes.
 
 ---
 
@@ -96,37 +148,33 @@ Pres: 1013 hPa
 Initializes the sensor bus and OLED:
 
 ```python
-i2c_sensor = I2C(0, scl=Pin(1), sda=Pin(0), freq=100000)
+i2c = I2C(0, scl=Pin(1), sda=Pin(0), freq=100000)
 i2c_oled = SoftI2C(scl=Pin(9), sda=Pin(8))
-````
+```
 
 ### Sensors Initialization
 
 ```python
-scd4x = SCD4X(i2c_sensor)
-bme = bme280.BME280(i2c=i2c_sensor, address=0x76)
+scd = SCD4X(i2c)
+bme = bme280.BME280(i2c=i2c, address=0x76)
 ```
 
-### OLED Display Function
+### CO₂ Levels
 
 ```python
-def update_oled(temp, ppm, hum, pres):
-    oled.fill(0)
-    oled.text(f"Temp: {temp:.1f}C", 0, 16)
-    oled.text(f"Humid: {hum}%", 0, 32)
-    oled.text(f"CO2: {ppm} ppm", 0, 48)
-    oled.text(f"Pres: {pres}", 0, 56)
-    oled.show()
+CO2_OK, CO2_HIGH, CO2_BAD = 800, 1200, 2000     # screen and LED only, never any sound
+CO2_UNSAFE = 5000            # 8-hour workplace limit; the only level that sounds the alarm
+CO2_CLEAR = 4500             # alarm ends below this
 ```
 
 ### Main Loop Logic
 
-1. Check if SCD4x has new data.
-2. Read measurements from SCD4x and BME280.
-3. Convert BME280 values from strings to floats.
-4. Compute average temperature and humidity.
-5. Update OLED display.
-6. Wait 5 seconds before repeating.
+1. Check if the SCD4x has new data, and read the BME280 along with it.
+2. Average temperature and humidity, and correct CO₂ for the air pressure.
+3. Restart the sensor if no reading arrives for 8 seconds.
+4. Update the alarm, LED and snooze button.
+5. Keep Wi-Fi connected, and download weather, news or prices when they are due.
+6. Pick the page to show and draw it.
 
 ---
 
@@ -134,40 +182,44 @@ def update_oled(temp, ppm, hum, pres):
 
 ```mermaid
 flowchart TD
-    A[Start] --> B[Initialize I2C & Sensors]
-    B --> C[Warm-up countdown on OLED]
-    C --> D{Data ready?}
+    A[Start] --> B[Initialize I2C, Sensors & Wi-Fi]
+    B --> C[Warm-up screen on OLED]
+    C --> D{New CO2 data?}
     D -- Yes --> E[Read SCD4x & BME280]
-    E --> F[Compute avg Temp & Humidity]
-    F --> G[Update OLED display]
-    D -- No --> H[Display Not Ready]
-    G --> I[Wait 5s]
+    E --> F[Average values, correct CO2 for pressure]
+    F --> G{5000 ppm or more, 3 times in a row?}
+    G -- Yes --> H[Sound alarm]
+    G -- No --> I[Update LED]
     H --> I
-    I --> D
+    D -- No --> J{No data for 8 s?}
+    J -- Yes --> K[Restart sensor]
+    J -- No --> I
+    K --> I
+    I --> L[Fetch weather, news or prices if due]
+    L --> M[Draw page on OLED]
+    M --> D
 ```
 
 ---
 
 ## 📈 Example OLED Output
 
-```
-Temp: 23.4°C
-Humid: 47%
-CO2: 415 ppm
-Pres: 1012 hPa
-```
+![Screens](screens.png)
 
 ---
 
 ## 🔧 Customization
 
-* Change **update interval** by modifying `sleep(5)` in the main loop.
-* Adjust OLED dimensions in the initialization if using a different screen.
-* Add **data logging** to SD card or online database for long-term monitoring.
+The settings are at the top of `co2.py`. Run `python install.py` again after a change.
+
+* Change the **CO₂ levels** with `CO2_OK`, `CO2_HIGH`, `CO2_BAD` and `CO2_UNSAFE`.
+* Change the **night hours** with `NIGHT_START` and `NIGHT_END`.
+* Pick your own **news feed** with `NEWS_URL` and your own **stocks** with `TICKER_PAGES`.
+* Turn off the holiday screens with `FESTIVE = False`, or the online pages with `USE_WIFI = False`.
+* Change the board or housing by editing `dims.py`. Then run `pcb/make_board.py` with KiCad's own Python, and `case/case.py` with a Python that has CadQuery.
 
 ---
 
 ## 📜 License
 
-This project is licensed under the **MIT License** – see the [LICENSE](LICENSE) file.
-
+This project is licensed under the **MIT License**, see the [LICENSE](LICENSE) file.

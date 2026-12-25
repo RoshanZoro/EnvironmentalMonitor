@@ -1,0 +1,7 @@
+config.py
+*.mpy
+__pycache__/
+case/models/
+pcb/gerbers/
+pcb/drc.json
+*.kicad_prl
