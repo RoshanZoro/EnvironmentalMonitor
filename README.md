@@ -3,7 +3,7 @@
 
 ![Python](https://img.shields.io/badge/Python-MicroPython-blue?logo=python) ![Platform](https://img.shields.io/badge/Platform-Raspberry%20Pi%20Pico%20W-green?logo=raspberry-pi) ![License](https://img.shields.io/badge/License-MIT-yellow)
 
-A MicroPython project that monitors **CO₂, temperature, humidity, and pressure** in a room. A Raspberry Pi Pico W reads an **SCD4x CO₂ sensor** and a **BME280**, and shows the values on a **128x64 SSD1306 OLED**. Over Wi-Fi it also shows the time, weather, news headlines and market prices. The repo includes a PCB and a 3D-printable housing.
+A MicroPython project that monitors **CO₂, temperature, humidity, and pressure** in a room. A Raspberry Pi Pico W reads an **SCD4x CO₂ sensor** and a **BME280**, and shows the values on a **128x64 SSD1306 OLED**. Over Wi-Fi it also shows the time, weather, a rain radar, news headlines, market prices and a daily Bible verse. The repo includes a PCB and a 3D-printable housing.
 
 ![Housing](case/housing-front.png)
 
@@ -18,6 +18,8 @@ A MicroPython project that monitors **CO₂, temperature, humidity, and pressure
 - ✅ Snooze button that mutes the alarm for 10 minutes (BOOTSEL works too).
 - ✅ Night mode from 22:00 to 07:00 with a very dim screen that shows only the time and CO₂.
 - ✅ Clock, weather, rain warning, news and market prices over Wi-Fi.
+- ✅ Rain radar around your location, with a one-hour forecast and the rain at your spot in mm/h.
+- ✅ Bible verse of the day between Roman pillars.
 - ✅ Holiday screens and snow.
 - ✅ Restarts the CO₂ sensor when it stops responding, and keeps the clock and online pages running meanwhile.
 - ✅ Custom PCB and 3D-printable housing.
@@ -34,7 +36,7 @@ A MicroPython project that monitors **CO₂, temperature, humidity, and pressure
 | SSD1306 OLED (128x64) | Displays live readings |
 | 5 mm LED + 330 Ω resistor | Shows the air quality at a glance |
 | Passive buzzer + 100 Ω resistor | Alarm |
-| Push button (optional) | Snoozes the alarm |
+| Push button (optional) | Snoozes the alarm, opens the rain radar |
 | Jumper wires & breadboard, or the PCB | For connecting the parts |
 
 > ⚠️ Note: An SCD40 is only specified up to 2000 ppm. Use an **SCD41** (up to 5000 ppm) if you want the alarm.
@@ -139,6 +141,7 @@ python install.py
 
 3. The CO₂ reading refreshes every **5 seconds** automatically.
 4. The alarm needs three high readings in a row, so breathing on the sensor does not set it off. It stops below 4500 ppm. Press the button to mute it for 10 minutes.
+5. Without an alarm, the button opens the rain radar. Press it again to go back.
 
 ---
 
@@ -173,7 +176,7 @@ CO2_CLEAR = 4500             # alarm ends below this
 2. Average temperature and humidity, and correct CO₂ for the air pressure.
 3. Restart the sensor if no reading arrives for 8 seconds.
 4. Update the alarm, LED and snooze button.
-5. Keep Wi-Fi connected, and download weather, news or prices when they are due.
+5. Keep Wi-Fi connected, and download weather, radar, news, prices or the verse when they are due. Downloads run in small steps, so the screen keeps moving.
 6. Pick the page to show and draw it.
 
 ---
@@ -195,7 +198,7 @@ flowchart TD
     J -- Yes --> K[Restart sensor]
     J -- No --> I
     K --> I
-    I --> L[Fetch weather, news or prices if due]
+    I --> L[Fetch weather, radar, news, prices or verse if due]
     L --> M[Draw page on OLED]
     M --> D
 ```
@@ -206,6 +209,20 @@ flowchart TD
 
 ![Screens](screens.png)
 
+### 🌧️ Rain Radar
+
+![Rain radar](radar.gif)
+
+The radar plays the last 20 minutes and then the coming hour. It works out how fast the rain moves from the last three radar pictures and moves it along, so the forecast is an estimate. Checkered areas are light rain, solid areas are heavier rain. Next to the time is the rain at your location.
+
+`install.py` draws the map for your location the first time you run it.
+
+### 📖 Verse of the Day
+
+![Verse of the day](verse.gif)
+
+Long verses continue on a second page.
+
 ---
 
 ## 🔧 Customization
@@ -215,8 +232,21 @@ The settings are at the top of `co2.py`. Run `python install.py` again after a c
 * Change the **CO₂ levels** with `CO2_OK`, `CO2_HIGH`, `CO2_BAD` and `CO2_UNSAFE`.
 * Change the **night hours** with `NIGHT_START` and `NIGHT_END`.
 * Pick your own **news feed** with `NEWS_URL` and your own **stocks** with `TICKER_PAGES`.
+* Change the **width of the radar map** with `RADAR_KM` in `config.py`.
+* Change how often the **news** and the **verse** appear with `NEWS_EVERY_CYCLES` and `VERSE_EVERY_CYCLES`.
+* Change the pillars and grapes in `verse_art.py`. Run it afterwards to rebuild `verse.bin` (needs `numpy`).
 * Turn off the holiday screens with `FESTIVE = False`, or the online pages with `USE_WIFI = False`.
 * Change the board or housing by editing `dims.py`. Then run `pcb/make_board.py` with KiCad's own Python, and `case/case.py` with a Python that has CadQuery.
+
+---
+
+## 🙏 Credits
+
+- Weather: [Open-Meteo](https://open-meteo.com)
+- Radar pictures: [RainViewer](https://www.rainviewer.com)
+- Map data: © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors
+- Bible verse: [OurManna](https://ourmanna.com)
+- Fonts: [Spleen](https://github.com/fcambus/spleen) by Frederic Cambus (BSD 2-Clause) and Adobe Times from the X11 fonts. Their licenses are in the `fonts` folder.
 
 ---
 

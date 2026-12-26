@@ -2,7 +2,7 @@ from array import array
 from binascii import a2b_base64
 from machine import Pin, I2C, SoftI2C, PWM
 from time import sleep, sleep_ms, ticks_ms, ticks_diff, ticks_add
-import gc, json, math, random, framebuf, socket, network
+import deflate, errno, gc, io, json, uctypes, math, micropython, random, framebuf, select, socket, network
 import time as _t
 try:
     import ntptime
@@ -19,7 +19,7 @@ except ImportError:
 from scd4x import SCD4X
 from ssd1306 import SSD1306_I2C
 import bme280
-from config import WIFI_NETWORKS, LAT, LON, TZ, FINNHUB_KEY
+from config import WIFI_NETWORKS, LAT, LON, TZ, RADAR_KM, FINNHUB_KEY
 
 # ================= SETTINGS =================
 WIFI_MIN_RSSI = -80              # weaker than this: only used if nothing better is in range
@@ -40,6 +40,13 @@ RAIN_PCT = 50                # rain probability (%) that counts as "rain"
 WX_EVERY_MS = 15 * 60 * 1000
 NEWS_EVERY_MS = 10 * 60 * 1000
 NEWS_COUNT = 3
+VERSE_URL = "https://beta.ourmanna.com/api/v1/get?format=json&order=daily"      # Bible verse of the day
+VERSE_EVERY_MS = 2 * 60 * 60 * 1000
+RADAR_API = "https://api.rainviewer.com/public/weather-maps.json"
+RADAR_EVERY_MS = 5 * 60 * 1000   # look for a new picture (there is one every 10 minutes)
+RADAR_FRAMES = 3                 # pictures to keep, 10 minutes apart: enough to see where the rain is going
+RADAR_FILE = "radar.tmp"
+RADAR_PAST, RADAR_AHEAD = 20, 60 # minutes the radar page plays: real pictures, then the rain moved on
 TICKER_EVERY_MS = 60 * 1000      # one symbol is refreshed per interval (whole list ~16 min)
 TICKER_FAST_MS = 15 * 1000       # ...but faster until every symbol has a first price
 TICKER_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{}?range=1d&interval=1d"
@@ -59,6 +66,7 @@ TICKER_PAGES = (
 GRAPH_STEP_MS = 90 * 1000        # one graph column per 90 s: 120 columns = 3 hours
 SLIDE_MS = 350                   # page slide animation, 0 = off
 NEWS_EVERY_CYCLES = 3        # show headlines every Nth screen cycle
+VERSE_EVERY_CYCLES = 2       # same for the Bible verse
 
 NIGHT_START, NIGHT_END = 22, 7   # night mode from 22:00 to 07:00 (local time)
 NIGHT_LED = 0.03                 # LED brightness at night (0-1)
@@ -75,7 +83,7 @@ BOOT_VOL = 2000                  # boot melody duty (quiet: far from 32768)
 ACK_VOL = 12000                  # short click when the button snoozes the alarm
 ALARM_VOL = 32768                # 50%, the loudest a PWM piezo gets
 ALARM_EVERY_MS = 8000            # how often the alarm repeats
-SNOOZE_MS = 10 * 60 * 1000       # front button or BOOTSEL mutes the alarm for this long
+SNOOZE_MS = 10 * 60 * 1000       # front button or BOOTSEL mutes the alarm for this long (no alarm: shows the radar)
 BTN_POLL_MS = 150                # how often the BOOTSEL button is checked
 
 USE_WIFI = True                  # set False to test whether Wi-Fi causes the stalls
@@ -90,9 +98,9 @@ FESTIVE_TEST = None              # preview a theme any day: "xmas" "yule" "adven
                                  # "goodfri" "easter" "eggs" "ascension" "pentecost"
 
 WARMUP, RUN, ERROR = 0, 1, 2
-P_CO2, P_WX, P_RAIN, P_NEWS, P_FEST, P_TICK, P_GRAPH = 0, 1, 2, 3, 4, 5, 6
+P_CO2, P_WX, P_RAIN, P_NEWS, P_FEST, P_TICK, P_GRAPH, P_RADAR, P_VERSE = 0, 1, 2, 3, 4, 5, 6, 7, 8
 SHOW_MS = {P_CO2: 40000, P_WX: 7000, P_RAIN: 6000, P_NEWS: 8000, P_FEST: 8000, P_TICK: 6000,
-           P_GRAPH: 8000}
+           P_GRAPH: 8000, P_RADAR: 14000, P_VERSE: 12000}
 
 WX_URL = ("https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}"
           "&current=temperature_2m,weather_code,is_day"
@@ -122,7 +130,8 @@ wlan = network.WLAN(network.STA_IF)
 boot = ticks_ms()
 stats = {"samples": 0, "stalls": 0, "idle": 0, "restarts": 0, "scd_err": 0, "crc": 0,
          "bme_err": 0, "oled_err": 0, "weather_ok": 0, "weather_fail": 0,
-         "news_ok": 0, "news_fail": 0, "clock_ok": 0, "clock_fail": 0, "ticker_ok": 0, "ticker_fail": 0}
+         "news_ok": 0, "news_fail": 0, "clock_ok": 0, "clock_fail": 0, "ticker_ok": 0, "ticker_fail": 0,
+         "radar_ok": 0, "radar_fail": 0, "verse_ok": 0, "verse_fail": 0}
 t_fetch = t_bme = None                 # ticks of last fetch end / BME read
 wifi_was = None
 http_bytes = 0
@@ -297,10 +306,13 @@ def read_bme():
     try:
         if bme is None:
             bme = bme280.BME280(i2c=i2c, address=0x76)
-        t, p, h = bme.values
-    except RuntimeError as e:
+        t, p, h = [num(v) for v in bme.values]
+        if not 760 <= p <= 1100:                 # a sensor that just got power back sends nonsense first
+            raise OSError("pressure {}".format(p))
+    except (OSError, RuntimeError) as e:
+        bme = None                               # set it up again next time, it may have lost power
         raise OSError(str(e))
-    return num(t), num(p), num(h)
+    return t, p, h
 
 
 def restart(idle=False):
@@ -416,35 +428,95 @@ class HTTPError(ValueError):
     """HTTP status other than 200; the status code is e.args[0]."""
 
 
-def http_get(url, max_bytes=8000, ua="pico", extra=""):
-    """Minimal HTTPS GET. Uses HTTP/1.0 so servers don't send chunked data."""
-    global http_bytes
+# Everything below is a generator: it yields whenever it has to wait, so the screen keeps moving during downloads.
+def net_wait(t0):
+    if ticks_diff(ticks_ms(), t0) > 8000:
+        raise OSError("timeout")
+
+
+def http_open(url, ua="pico", extra=""):
+    """Send an HTTPS GET and return the stream. Uses HTTP/1.0 so servers don't send chunked data."""
+    global radar_unzip
     _, _, host, path = url.split("/", 3)
+    radar_unzip = None                       # the encryption can use that memory
     gc.collect()
     s = socket.socket()
     try:
-        s.settimeout(8)
-        s.connect(socket.getaddrinfo(host, 443)[0][-1])
+        addr = socket.getaddrinfo(host, 443)[0][-1]
+        yield
+        s.setblocking(False)
         try:
-            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-            ctx.verify_mode = ssl.CERT_NONE
-            s = ctx.wrap_socket(s, server_hostname=host)
-        except AttributeError:
-            s = ssl.wrap_socket(s, server_hostname=host)
+            s.connect(addr)
+        except OSError as e:
+            if e.errno != errno.EINPROGRESS:
+                raise
+        p = select.poll()
+        p.register(s, select.POLLOUT)
+        t0 = ticks_ms()
+        while not p.poll(0):
+            net_wait(t0)
+            yield
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.verify_mode = ssl.CERT_NONE
+        s = ctx.wrap_socket(s, server_hostname=host, do_handshake_on_connect=False)
+        yield
         req = "GET /{} HTTP/1.0\r\nHost: {}\r\nUser-Agent: {}\r\nAccept: */*\r\n{}Connection: close\r\n\r\n"
-        s.write(req.format(path, host, ua, extra).encode())
+        req = req.format(path, host, ua, extra).encode()
+        t0 = ticks_ms()
+        while req:
+            gc.threshold(-1)                 # cleaning up during the encryption would double the time
+            n = s.write(req)
+            gc.threshold(8192)
+            req = req[n or 0:]
+            net_wait(t0)
+            yield
+    except Exception:
+        gc.threshold(8192)
+        s.close()
+        raise
+    return s
+
+
+def net_read(s, n):
+    """Up to n bytes, b"" at the end."""
+    t0 = ticks_ms()
+    while True:
+        d = s.read(n)
+        if d is not None:
+            return d
+        net_wait(t0)
+        yield
+
+
+def net_exact(s, n):
+    d = b""
+    while len(d) < n:
+        part = yield from net_read(s, n - len(d))
+        if not part:
+            raise ValueError("image cut off")
+        d += part
+    return d
+
+
+def http_get(url, max_bytes=8000, ua="pico", extra=""):
+    global http_bytes
+    s = yield from http_open(url, ua, extra)
+    try:
         data = b""
         try:
             while len(data) < max_bytes:
-                chunk = s.read(1024)
+                chunk = yield from net_read(s, 1024)
                 if not chunk:
                     break
                 data += chunk
+                yield
         except OSError:
             if not data:
                 raise
     finally:
         s.close()
+        s = None
+        gc.collect()                         # else what is made next lands in the middle of the freed memory
     head, _, body = data.partition(b"\r\n\r\n")
     try:
         code = int(head[9:12].decode())
@@ -456,9 +528,54 @@ def http_get(url, max_bytes=8000, ua="pico", extra=""):
     return body
 
 
+def fetch_png(url, limit):
+    """Save the compressed pixels of a 256x256 RGBA PNG. In a file, because memory has no room for them."""
+    global http_bytes
+    s = yield from http_open(url)
+    try:
+        head = bytearray()
+        while head[-4:] != b"\r\n\r\n":
+            head.extend((yield from net_exact(s, 1)))
+            if len(head) % 32 == 0:
+                yield
+            if len(head) > 3000:
+                raise ValueError("bad response")
+        head = bytes(head)
+        code = int(head[9:12].decode())
+        if code != 200:
+            raise HTTPError(code)
+        size = 0
+        for h in head.decode().lower().split("\r\n"):
+            if h.startswith("content-length:"):
+                size = int(h[15:].strip())
+        if not 0 < size <= limit:
+            raise ValueError("size {}".format(size))
+        http_bytes = size
+        h = yield from net_exact(s, 33)
+        if h[16:26] != b"\x00\x00\x01\x00\x00\x00\x01\x00\x08\x06":
+            raise ValueError("unexpected image format")
+        with open(RADAR_FILE, "wb") as out:
+            while True:
+                h = yield from net_exact(s, 8)
+                if h[4:] == b"IEND":
+                    return
+                n = int.from_bytes(h[:4], "big")
+                while n:
+                    part = yield from net_exact(s, min(n, 1024))
+                    if h[4:] == b"IDAT":
+                        out.write(part)
+                    n -= len(part)
+                    yield
+                yield from net_exact(s, 4)
+    finally:
+        s.close()
+        s = None
+        gc.collect()                         # else what is made next lands in the middle of the freed memory
+
+
 def fetch_weather():
     global wx
-    d = json.loads(http_get(WX_URL, 6000))
+    d = json.loads((yield from http_get(WX_URL, 6000)))
     cur = d["current"]
     tm = cur["time"]                                   # "2026-09-19T14:15"
     h, m = int(tm[11:13]), int(tm[14:16])
@@ -498,7 +615,7 @@ def fetch_weather():
 
 def fetch_news():
     global news
-    body = http_get(NEWS_URL, 7000)
+    body = yield from http_get(NEWS_URL, 7000)
     s = bytes(b for b in body if b < 128).decode()     # OLED font is ASCII only
     out = []
     i = s.find("<item")
@@ -525,6 +642,53 @@ def fetch_news():
         raise ValueError("no headlines parsed from {} bytes".format(len(s)))
     news = out
     return "{} headlines, first: {}".format(len(out), out[0][:40])
+
+
+verse = None                               # (reference, pages), see verse_layout
+VERSE_GLYPHS, VERSE_FRAME = 329, 329 + 2 * 2280           # places in verse.bin
+try:
+    with open("verse.bin", "rb") as f:     # made by verse_art.py
+        verse_art = f.read(326) if f.read(3) == b"VA3" else None
+except OSError:
+    verse_art = None
+
+
+def verse_width(s, bold=0):
+    return sum(verse_art[95 * bold + ord(c) - 32] for c in s)
+
+
+def verse_layout(text):
+    """Split into pages of up to 4 lines, all about equally full. Grapes hang next to the first line, so it is shorter."""
+    best = None
+    for rows in (4, 3, 2, 1):
+        pages, page, cur = [], [], ""
+        for w in text.split():
+            t = cur + " " + w if cur else w
+            if cur and verse_width(t) > (92 if page else 70):
+                page.append(cur)
+                t = w
+                if len(page) == rows:
+                    pages.append(page)
+                    page = []
+            cur = t
+        pages.append(page + [cur])
+        if best and len(pages) > len(best):
+            break
+        best = pages
+    return best[:6]
+
+
+def fetch_verse():
+    global verse
+    d = json.loads((yield from http_get(VERSE_URL, 3000)))["verse"]["details"]
+    text = d["text"]
+    for a, b in (("\u2018", "'"), ("\u2019", "'"), ("\u201c", '"'), ("\u201d", '"'), ("\u2013", "-"), ("\u2014", "-"), ("\u2026", "...")):
+        text = text.replace(a, b)
+    text = "".join(c if " " <= c <= "~" else " " for c in text)
+    if not text.strip():
+        raise ValueError("no verse")
+    verse = (d["reference"], verse_layout(text))
+    return "{}, {} pages".format(verse[0], len(verse[1]))
 
 
 quotes = {}                                # Yahoo symbol -> (price, % change vs previous close)
@@ -564,7 +728,7 @@ def fmt_pct(v):
 
 
 def fetch_finnhub(fsym):
-    body = http_get("https://finnhub.io/api/v1/quote?symbol=" + fsym, 2500, UA,
+    body = yield from http_get("https://finnhub.io/api/v1/quote?symbol=" + fsym, 2500, UA,
                     "X-Finnhub-Token: " + FINNHUB_KEY + "\r\n")
     s = bytes(b for b in body if b < 128).decode()
     p = jnum(s, "c")
@@ -575,7 +739,7 @@ def fetch_finnhub(fsym):
 
 
 def fetch_yahoo(sym):
-    body = http_get(TICKER_URL.format(sym.replace("^", "%5E")), 4500, UA)
+    body = yield from http_get(TICKER_URL.format(sym.replace("^", "%5E")), 4500, UA)
     s = bytes(b for b in body if b < 128).decode()
     p = jnum(s, "regularMarketPrice")
     prev = jnum(s, "chartPreviousClose")
@@ -590,7 +754,7 @@ def fetch_ticker():
     src = "YH"
     if FINNHUB_KEY and not fh_off and fsym and ysym not in fh_bad:
         try:
-            p, pct = fetch_finnhub(fsym)
+            p, pct = yield from fetch_finnhub(fsym)
             src = "FH"
         except HTTPError as e:
             code = e.args[0] if e.args else 0
@@ -606,9 +770,347 @@ def fetch_ticker():
             fh_bad.add(ysym)
             log("TICKER", name, "Finnhub gave no usable data ({}) -> Yahoo".format(e))
     if src == "YH":
-        p, pct = fetch_yahoo(ysym)
+        p, pct = yield from fetch_yahoo(ysym)
     quotes[ysym] = (p, pct)
     return "{} {} {}% [{}]".format(name, fmt_price(p), fmt_pct(pct), src)
+
+
+# The rain is kept as 64x64 cells of 4x4 radar pixels (zoom 7), 0-255 per cell. Your location is at 31.5, 31.5.
+RADAR_X, RADAR_Y = 66, 32                    # your location on the screen, same as in radar_map.py
+CELL_KM = 4 * 40075 * math.cos(math.radians(LAT)) / 32768
+# radar value -> mm/h, from RainViewer's colour table and the usual Z = 200 R^1.6
+RADAR_MM = ((56, 0.1), (76, 0.3), (110, 0.65), (126, 1), (140, 1.5), (156, 2.7), (165, 4.9), (184, 5.6), (200, 10), (216, 20), (235, 24), (256, 30))
+radar = []               # [unix time, path, cells or None], oldest first
+radar_host = ""
+radar_due = None         # ticks of the next look for new pictures
+radar_t = None           # ticks of the last successful look
+radar_rain = None        # rain pixels on the map, added up over the coming hour; None = not known yet
+radar_move = (0, 0)      # cells per minute
+radar_end = RADAR_AHEAD  # minutes after the newest picture that the pictures reach far enough for
+radar_buf = bytearray(6 * 1024)
+radar_pool = [bytearray(4096) for _ in range(RADAR_FRAMES)]
+radar_unzip = None
+
+
+def radar_reserve():
+    """Unpacking needs 32 KB in one piece. Between downloads an unpacker holds that much at the end of the memory,
+    because new things are put at the start."""
+    global radar_unzip
+    radar_unzip = None
+    gc.collect()
+    fill = [None] * 40
+    n = 0
+    try:
+        while n < 40:
+            fill[n] = bytearray(4096)
+            n += 1
+    except MemoryError:
+        pass
+    at = [uctypes.addressof(x) if x else 0 for x in fill[:n]] if n == 40 else None
+    if at is None:                           # memory is full now: make room for the list first
+        fill[0] = None
+        at = [uctypes.addressof(x) if x else 0 for x in fill[:n]]
+    last = 0
+    for i in range(8, n):
+        if at[i - 8] and at[i] - at[i - 8] == 8 * 4096 and at[i] > at[last]:
+            last = i
+    if last:
+        for i in range(last - 8, last + 1):
+            fill[i] = None
+    try:
+        z = deflate.DeflateIO(io.BytesIO(b"\x78\x01\x01\x01\x00\xfe\xff\x00"), deflate.ZLIB)
+        z.readinto(bytearray(1))
+        radar_unzip = z
+    except MemoryError:
+        fill = None
+        log("RADAR", "no 32 KB in one piece, free", gc.mem_free())
+
+
+gc.threshold(8192)       # without it new values spread out over all free memory, and no 32 KB stay together
+radar_reserve()
+radar_par = array("i", [0] * 72)
+try:
+    with open("radar_map.bin", "rb") as f:       # made by radar_map.py: lines, gap around them, names, room for them
+        radar_map = f.read(4096)
+        if not f.read(3).startswith(b"v3"):
+            radar_map = None
+except OSError:
+    radar_map = None
+
+
+@micropython.viper
+def radar_row(row: ptr8, acc: ptr16):
+    """Add one line of coloured pixels to the cells."""
+    p = 1
+    for x in range(256):
+        r = row[p]
+        g = row[p + 1]
+        b = row[p + 2]
+        a = row[p + 3]
+        p += 4
+        if a < 255:                              # drizzle or cloud, mostly not reaching the ground
+            v = (a - 60) * 28 >> 8
+            if v < 0:
+                v = 0
+            elif v > 14:
+                v = 14
+        elif b >= 104 and r < 255:               # light to moderate: pale to dark blue
+            v = 76 + ((221 - g) * 152 >> 8)
+        elif r == 255 and b == 0:                # heavy: yellow to orange
+            v = 184 + ((238 - g) * 77 >> 8)
+        else:
+            v = 255
+        acc[x >> 2] += v
+
+
+def radar_picture():
+    global radar_unzip
+    row = bytearray(1025)
+    cells = next(b for b in radar_pool if not any(f[2] is b for f in radar))
+    with open(RADAR_FILE, "rb") as f:
+        z = deflate.DeflateIO(f, deflate.ZLIB)
+        radar_unzip = z                      # frees the previous one, so the first read finds its 32 KB there
+        gc.collect()
+        for y in range(64):
+            acc = array("H", [0] * 64)
+            for _ in range(4):
+                if z.readinto(row) != 1025 or row[0]:
+                    raise ValueError("unexpected image data")
+                radar_row(row, acc)
+            for x in range(64):
+                cells[y * 64 + x] = min(acc[x] >> 4, 255)
+            yield
+    return cells
+
+
+@micropython.viper
+def radar_diff(a: ptr8, b: ptr8, dx: int, dy: int) -> int:
+    """How badly b fits on a moved by dx, dy."""
+    x0 = dx if dx > 0 else 0
+    x1 = 64 + dx if dx < 0 else 64
+    y = dy if dy > 0 else 0
+    y1 = 64 + dy if dy < 0 else 64
+    total = 0
+    n = 0
+    while y < y1:
+        i = y * 64
+        j = (y - dy) * 64 - dx
+        for x in range(x0, x1):
+            d = b[i + x] - a[j + x]
+            total += d * d
+        n += x1 - x0
+        y += 2
+    return total * 8 // n
+
+
+def radar_motion():
+    """Speed of the rain in cells per minute, from the oldest and the newest picture."""
+    have = [f for f in radar if f[2]]
+    if len(have) < 2:
+        return 0, 0
+    a, b = have[0][2], have[-1][2]
+    if max(a) < 60 or max(b) < 60:
+        return 0, 0
+    cost = lambda x, y: radar_diff(a, b, x, y) + (x * x + y * y) // 4
+    best = None
+    for y in range(-14, 15):
+        row = min((cost(x, y), x, y) for x in range(-14, 15))
+        best = row if best is None else min(best, row)
+        yield
+    _, x, y = best
+    c = cost(x, y)
+    l, r, u, d = cost(x - 1, y), cost(x + 1, y), cost(x, y - 1), cost(x, y + 1)
+    if l + r > 2 * c:
+        x += (l - r) / (2 * (l + r - 2 * c))
+    if u + d > 2 * c:
+        y += (u - d) / (2 * (u + d - 2 * c))
+    t = (have[-1][0] - have[0][0]) / 60
+    return x / t, y / t
+
+
+@micropython.viper
+def radar_field(cells: ptr8, buf: ptr8, par: ptr32):
+    """Smooth the cells up to 128x64 pixels: rain in layer 0, heavier rain in layer 1."""
+    for i in range(2048):
+        buf[i] = 0
+    step = par[2]
+    fy = par[1]
+    for y in range(64):
+        cy = (fy + 32768) >> 16
+        if 0 < cy < 63:
+            u = (fy - (cy << 16)) >> 8
+            w0 = (128 - u) * (128 - u) >> 7
+            w2 = (128 + u) * (128 + u) >> 7
+            w1 = 1024 - w0 - w2
+            k = cy * 64
+            for i in range(64):
+                par[8 + i] = cells[k - 64 + i] * w0 + cells[k + i] * w1 + cells[k + 64 + i] * w2
+            fx = par[0]
+            k = (y >> 3) * 128
+            bit = 1 << (y & 7)
+            for x in range(128):
+                cx = (fx + 32768) >> 16
+                if 0 < cx < 63:
+                    u = (fx - (cx << 16)) >> 8
+                    w0 = (128 - u) * (128 - u) >> 7
+                    w2 = (128 + u) * (128 + u) >> 7
+                    v = par[7 + cx] * w0 + par[8 + cx] * (1024 - w0 - w2) + par[9 + cx] * w2
+                    if v > 58720256:             # 56 of 255
+                        buf[k + x] |= bit
+                        if v > 134217728:        # 128 of 255
+                            buf[1024 + k + x] |= bit
+                fx += step
+        fy += step
+
+
+def radar_here(minutes):
+    """Rain at your location in mm/h, this many minutes after the newest picture."""
+    have = [f for f in radar if f[2]]
+    new = have[-1][0]
+    f = min(have, key=lambda f: abs(f[0] - new - minutes * 60))
+    t = minutes - (f[0] - new) / 60
+    x, y = 31.5 - radar_move[0] * t, 31.5 - radar_move[1] * t
+    cx, cy = int(x + 0.5), int(y + 0.5)
+    if not (0 < cx < 63 and 0 < cy < 63):
+        return 0
+    wx3, wy3 = [((0.5 - u) ** 2 / 2, 0.75 - u * u, (0.5 + u) ** 2 / 2) for u in (x - cx, y - cy)]
+    v = sum(f[2][(cy + j - 1) * 64 + cx + i - 1] * wx3[i] * wy3[j] for i in range(3) for j in range(3))
+    if v < RADAR_MM[0][0]:
+        return 0
+    for (v0, a), (v1, b) in zip(RADAR_MM, RADAR_MM[1:]):
+        if v < v1:
+            return a + (b - a) * (v - v0) / (v1 - v0)
+    return RADAR_MM[-1][1]
+
+
+@micropython.viper
+def radar_edge(buf: ptr8, src: int, dst: int, wider: int):
+    """Layer src one pixel wider or narrower, into layer dst."""
+    s = src << 10
+    t = dst << 10
+    for i in range(1024):
+        c = buf[s + i]
+        x = i & 127
+        l = buf[s + i - 1] if x > 0 else c
+        r = buf[s + i + 1] if x < 127 else c
+        u = c << 1 | (buf[s + i - 128] >> 7 if i > 127 else c & 1)
+        d = c >> 1 | ((buf[s + i + 128] & 1) << 7 if i < 896 else c & 128)
+        buf[t + i] = (c | l | r | u | d) if wider else (c & l & r & u & d)
+
+
+@micropython.viper
+def radar_and(buf: ptr8, a: int, b: int):
+    a = a << 10
+    b = b << 10
+    for i in range(1024):
+        buf[a + i] &= buf[b + i]
+
+
+@micropython.viper
+def radar_mix(buf: ptr8, lines: ptr8, out: ptr8):
+    """Rain like the CO2 graph: a line, a black gap, then an even checkerboard. Heavier rain is solid."""
+    for i in range(1024):
+        rain = buf[i]
+        heavy = buf[1024 + i]
+        rim = rain & (buf[2048 + i] ^ 255)
+        near = buf[4096 + i]
+        v = buf[3072 + i] & (0xAA if i & 1 else 0x55) | rim
+        v = v & (near & (rim ^ 255) ^ 255) | heavy
+        m = lines[i]
+        v = v & (lines[1024 + i] & rain & (heavy ^ 255) ^ 255) & (m & heavy ^ 255) | m & (heavy ^ 255)
+        out[i] = v
+
+
+@micropython.viper
+def radar_names(names: ptr8, out: ptr8):
+    for i in range(1024):
+        out[i] = out[i] & (names[1024 + i] ^ 255) | names[i]
+
+
+def radar_layers(minutes):
+    """Rain at this many minutes after the newest picture, into radar_buf."""
+    have = [f for f in radar if f[2]]
+    new = have[-1][0]
+    f = min(have, key=lambda f: abs(f[0] - new - minutes * 60))
+    t = minutes - (f[0] - new) / 60
+    step = RADAR_KM / 128 / CELL_KM
+    radar_par[0] = int((31.5 - RADAR_X * step - radar_move[0] * t) * 65536)
+    radar_par[1] = int((31.5 - RADAR_Y * step - radar_move[1] * t) * 65536)
+    radar_par[2] = int(step * 65536)
+    b = radar_buf
+    radar_field(f[2], b, radar_par)
+    radar_edge(b, 0, 2, 0)                   # drop specks: keep only what is near a spot that survives shrinking
+    radar_edge(b, 2, 3, 0)
+    radar_edge(b, 3, 4, 1)
+    radar_edge(b, 4, 5, 1)
+    radar_edge(b, 5, 4, 1)
+    radar_and(b, 0, 4)
+    radar_edge(b, 0, 2, 0)
+    radar_edge(b, 2, 3, 0)
+    radar_edge(b, 1, 4, 0)
+    radar_edge(b, 4, 5, 0)
+    radar_edge(b, 5, 4, 1)
+    radar_edge(b, 4, 5, 1)
+    radar_edge(b, 5, 4, 1)
+    radar_and(b, 1, 4)
+    radar_edge(b, 3, 5, 0)
+    radar_and(b, 1, 5)
+    radar_edge(b, 1, 4, 1)
+
+
+def radar_lag():
+    """Minutes since the newest picture."""
+    new = [f for f in radar if f[2]][-1][0]
+    return max(0, min(40, int(_t.time() - new) // 60)) if clock_set else 10
+
+
+def radar_plan():
+    """After a new picture: where is the rain going, how far ahead can we see, and does it reach the map?"""
+    global radar_move, radar_end, radar_rain
+    radar_move = yield from radar_motion()
+    step = RADAR_KM / 128 / CELL_KM
+    radar_end = RADAR_AHEAD + 40
+    for v, at, size in ((radar_move[0], RADAR_X, 128), (radar_move[1], RADAR_Y, 64)):
+        room = 30.5 - (at if v > 0 else size - at) * step
+        if v:
+            radar_end = min(radar_end, max(0, int(room / abs(v))))
+    lag = radar_lag()
+    n = 0
+    for m in range(0, RADAR_AHEAD + 1, 10):
+        if m + lag <= radar_end:
+            radar_layers(m + lag)
+            n += sum(1 for c in memoryview(radar_buf)[:1024] if c)
+            yield
+    radar_rain = n
+
+
+def fetch_radar():
+    """One download, in small steps so the screen keeps moving: the list when it is due, else the newest missing picture."""
+    global radar, radar_host, radar_due, radar_t
+    if radar_due is None or ticks_diff(ticks_ms(), radar_due) >= 0:
+        d = json.loads((yield from http_get(RADAR_API, 4000)))
+        have = {f[1]: f[2] for f in radar}
+        radar = [[f["time"], f["path"], have.get(f["path"])] for f in d["radar"]["past"][-RADAR_FRAMES:]]
+        radar_host = d["host"]
+        radar_t = ticks_ms()
+        radar_due = ticks_add(radar_t, RADAR_EVERY_MS)
+        return "{} new pictures".format(radar_missing())
+    f = [f for f in radar if f[2] is None][-1]
+    yield from fetch_png("{}{}/256/7/{}/{}/2/0_0.png".format(radar_host, f[1], LAT, LON), 90000)
+    f[2] = yield from radar_picture()
+    if len(radar) - radar_missing() > 1:
+        yield from radar_plan()
+        return "picture in, rain {}, moving {:.0f} km/h".format(
+            radar_rain, math.sqrt(radar_move[0] ** 2 + radar_move[1] ** 2) * CELL_KM * 60)
+    return "picture in"
+
+
+def radar_missing():
+    return sum(1 for f in radar if f[2] is None)
+
+
+def radar_ready(now):
+    return radar_t is not None and ticks_diff(now, radar_t) < 40 * 60 * 1000 and any(f[2] for f in radar)
 
 
 def sync_clock():
@@ -630,7 +1132,7 @@ def sync_clock():
     raise err
 
 
-def run_fetch(name, fn):
+def fetch_steps(name, fn):
     """Run a fetch, log start/result/duration, return True on success."""
     global t_fetch
     gc.collect()
@@ -638,6 +1140,8 @@ def run_fetch(name, fn):
     log("FETCH", name, "start | heap", gc.mem_free(), "| rssi", rssi())
     try:
         msg = fn()
+        if not isinstance(msg, str):
+            msg = yield from msg
         ok = True
         stats[name + "_ok"] += 1
         log("FETCH", name, "OK in {} ms{} | {}".format(
@@ -648,6 +1152,7 @@ def run_fetch(name, fn):
         stats[name + "_fail"] += 1
         log("FETCH", name, "FAILED after {} ms: {}: {}".format(
             ticks_diff(ticks_ms(), t0), type(e).__name__, e))
+    radar_reserve()
     t_fetch = ticks_ms()
     return ok
 
@@ -1128,8 +1633,47 @@ def draw_rain(now):
         big_num("{:02d}:00".format(r["start"]), 46, 14)
         line2 = ("in {}min".format(mins) if mins < 60
                  else "in {}h{:02d}m".format(mins // 60, mins % 60))
-    oled.text("{}% chance".format(r["peak"]), 46, 38)
+    t = "{}% chance".format(r["peak"])
+    oled.text(t, min(46, 128 - 8 * len(t)), 38)
     oled.text(line2, 46, 50)
+
+
+def draw_radar(now):
+    if not radar_ready(now):
+        oled.fill(0)
+        ctext("Loading radar" if wifi_was else "No Wi-Fi", 22)
+        oled.fill_rect(40 + now // 300 % 4 * 14, 40, 6, 6, 1)
+        return
+    lag = radar_lag()
+    t = ticks_diff(now, page_t0)
+    m = min(0, t // 100 - RADAR_PAST) if t < 3000 else (t - 3000) // 150
+    m = min(m, RADAR_AHEAD, max(0, radar_end - lag)) if radar_rain is not None else min(m, 0)
+    radar_layers(m + lag)
+    radar_mix(radar_buf, radar_map or bytes(2048), oled.buffer)
+    if radar_map:
+        radar_names(memoryview(radar_map)[2048:], oled.buffer)
+    else:
+        disc(RADAR_X, RADAR_Y, 4, 0)
+        oled.ellipse(RADAR_X, RADAR_Y, 3, 3, 1)
+    new = [f for f in radar if f[2]][-1][0]
+    u = new + (lag + m) * 60
+    if m:                                    # steps of 5 minutes, else the numbers change too fast to read
+        u = (u + 150) // 300 * 300
+    mm = radar_here((u - new) / 60)
+    u = (u + tz_offset(u)) % 86400 // 60
+    label = "{:02d}:{:02d}".format(u // 60, u % 60)
+    if small_font:
+        label += " {}mm/h".format("0" if not mm else "{:.1f}".format(mm) if mm < 9.95 else int(mm + 0.5))
+    w = (5 if small_font else 8) * len(label) + 3
+    oled.fill_rect(0, 0, w, 10, 0)
+    oled.hline(0, 10, w + 1, 1)
+    oled.vline(w, 0, 11, 1)
+    if small_font:
+        for i, c in enumerate(label):
+            k = 5 * (ord(c) - 32)
+            oled.blit(framebuf.FrameBuffer(bytearray(small_font[k:k + 5]), 5, 8, framebuf.MONO_VLSB), 2 + 5 * i, 1)
+    else:
+        oled.text(label, 1, 1)
 
 
 def draw_news(now, idx):
@@ -1144,6 +1688,87 @@ def draw_news(now, idx):
             break
         oled.text(ln[:n], 0, 14 + k * 8)
         n -= len(ln)
+
+
+try:
+    with open("font5x8.bin", "rb") as f:
+        small_font = f.read()
+except OSError:
+    small_font = None
+
+
+verse_page = bytearray(1024)               # the page as far as it is written
+verse_fb = framebuf.FrameBuffer(verse_page, 128, 64, framebuf.MONO_VLSB)
+verse_pos = [None, 0]                      # which page is on it, letters written
+
+
+def verse_text(f, fb, s, x, y, bold=0):
+    for c in s:
+        i = ord(c) - 32
+        if i:
+            f.seek(VERSE_GLYPHS + 2280 * bold + 24 * i)
+            fb.blit(framebuf.FrameBuffer(bytearray(f.read(24)), 12, 16, framebuf.MONO_VLSB), x, y - 11, 0)
+        x += verse_art[95 * bold + i]
+    return x
+
+
+def verse_sprite(f, at, w, h, x, y):
+    f.seek(at)
+    verse_fb.blit(framebuf.FrameBuffer(bytearray(f.read(w * h // 8)), w, h, framebuf.MONO_VLSB), x, y, 0)
+
+
+@micropython.viper
+def verse_fade(old: ptr8, new: ptr8, mask: ptr8):
+    """Swap old for new in the pixels of an 8x8 mask."""
+    for i in range(1024):
+        m = mask[i & 7]
+        old[i] = old[i] & (m ^ 255) | new[i] & m
+
+
+def draw_verse(now, part):
+    ref, pages = verse
+    lines = pages[min(part, len(pages) - 1)]
+    top = (28, 26, 28, 25)[len(lines) - 1]
+    with open("verse.bin", "rb") as f:
+        if verse_pos[0] != page_t0:
+            verse_pos[:] = page_t0, 0
+            f.seek(VERSE_FRAME)
+            f.readinto(verse_page)
+            bold = 1 if verse_width(ref, 1) <= 124 else 0
+            w = verse_width(ref, bold)
+            x = (128 - w) // 2 + 1
+            verse_text(f, verse_fb, ref, x, 11, bold)
+            if x > 18:
+                verse_sprite(f, VERSE_FRAME + 1024, 14, 16, x - 18, 3)
+                verse_sprite(f, VERSE_FRAME + 1052, 14, 16, x + w + 3, 3)
+            if len(lines) < 3:
+                verse_sprite(f, VERSE_FRAME + 1080, 92, 24, 18, top + 11 * len(lines) - 7)
+        t = ticks_diff(now, page_t0) - (300 if part == 0 else 0)
+        if t < 900:                          # the pillars fade in, on a next page only the text changes
+            if part == 0:
+                oled.fill(0)
+            verse_fade(oled.buffer, verse_page, memoryview(verse_art)[254 + 8 * max(0, min(8, t // 100)):])
+            return
+        n = (t - 900) // 45
+        old = verse_pos[1]
+        verse_pos[1] = n
+        pen = None
+        for i, s in enumerate(lines):
+            if n <= 0:
+                break
+            x = (128 - verse_width(s)) // 2 + 1
+            y = top + 11 * i
+            done = min(len(s), max(0, old))
+            x = verse_text(f, verse_fb, s[done:n], x + verse_width(s[:done]), y)
+            if n <= len(s):
+                pen = x, y
+            old -= len(s)
+            n -= len(s)
+    oled.buffer[:] = verse_page
+    if pen:                                  # the quill
+        x, y = pen[0], pen[1] - 14 + now // 100 % 2
+        for k, key in ((222, 1), (190, 0)):
+            oled.blit(framebuf.FrameBuffer(bytearray(verse_art[k:k + 32]), 16, 16, framebuf.MONO_VLSB), x, y, key)
 
 
 def draw_ticker(now, idx):
@@ -1252,13 +1877,13 @@ def draw_snow(dens):
         flakes.pop()
     while len(flakes) < dens:
         flakes.append([random.randrange(128), random.randrange(640),
-                       random.randrange(3, 9), random.randrange(63)])
+                       random.randrange(3, 9), random.randrange(628)])
     for f in flakes:
         f[1] += f[2]
-        f[3] += 0.12
+        f[3] = (f[3] + 12) % 628             # whole numbers: decimals would end up all over the memory
         if f[1] >= 640:
             f[0], f[1], f[2] = random.randrange(128), 0, random.randrange(3, 9)
-        x = f[0] + int(2 * math.sin(f[3]))
+        x = f[0] + int(2 * math.sin(f[3] / 100))
         y = f[1] // 10
         if 0 <= x < 128 and oled.pixel(x, y) == 0:
             oled.pixel(x, y, 1)
@@ -1292,7 +1917,7 @@ def slide(now, key):
 
 def present(now, key):
     """Overlay effects, then push the frame to the display."""
-    n = 0 if night else SNOW.get(theme_now()[0], 0)
+    n = 0 if night or page in (P_RADAR, P_VERSE) else SNOW.get(theme_now()[0], 0)     # snow would look like rain
     if n:
         draw_snow(n)
     elif flakes:
@@ -1542,7 +2167,7 @@ except (OSError, ValueError) as e:
 inverted = False
 last_poll = last_frame = 0
 start = last_sample = last_restart = ticks_ms()
-next_wx = next_news = next_clock = last_bme = ticks_ms()
+next_wx = next_news = next_verse = next_clock = next_radar = last_bme = ticks_ms()
 next_tick = ticks_add(ticks_ms(), 30000)
 next_status = ticks_add(ticks_ms(), STATUS_EVERY_MS)
 next_rssi = graph_t = ticks_ms()
@@ -1554,11 +2179,18 @@ prev_theme = (None, 0)
 outage_t0 = None
 t_scd_err = ticks_add(ticks_ms(), -10000)
 btn_was = False
+radar_ask = None         # ticks of the button press that asked for the radar
+job = None               # download in progress
+night = False
 last_btn_poll = ticks_ms()
 
 # ================= MAIN LOOP =================
+loop_t = ticks_ms()
 while True:
     now = ticks_ms()
+    if ticks_diff(now, loop_t) > 500:
+        log("LOOP", "screen stood still for {} ms".format(ticks_diff(now, loop_t)))
+    loop_t = now
     sampled = False
 
     # ----- CO2 / BME280 -----
@@ -1624,13 +2256,44 @@ while True:
         restart(idle)
         last_restart = ticks_ms()
 
-    # ----- snooze button -----
+    # ----- button -----
     if ticks_diff(now, last_btn_poll) >= BTN_POLL_MS:
         last_btn_poll = now
-        pressed = alarm_on and (not snooze_btn.value() or bootsel_pressed())
+        pressed = not snooze_btn.value() or bootsel_pressed()
         if pressed and not btn_was:
-            alarm_snooze(now)
+            if alarm_on:
+                alarm_snooze(now)
+            elif radar_ask is not None:
+                radar_ask, page, page_t0 = None, P_CO2, now
+            else:
+                radar_ask, page, arg, page_t0 = now, P_RADAR, 0, now
+                if not radar_ready(now):
+                    next_radar = now
         btn_was = pressed
+
+    if sampled and job is None and radar_unzip is None:
+        radar_reserve()
+
+    # ----- download, a few steps at a time -----
+    if job is not None:
+        try:
+            while ticks_diff(ticks_ms(), now) < 40:
+                next(job)
+        except StopIteration as e:
+            t, ok, job = ticks_ms(), e.value, None
+            if job_name == "clock":
+                next_clock = ticks_add(t, NTP_EVERY_MS if ok else 60000)
+            elif job_name == "weather":
+                next_wx = ticks_add(t, WX_EVERY_MS if ok else 60000)
+            elif job_name == "news":
+                next_news = ticks_add(t, NEWS_EVERY_MS if ok else 120000)
+            elif job_name == "verse":
+                next_verse = ticks_add(t, VERSE_EVERY_MS if ok else 600000)
+            elif job_name == "radar":
+                next_radar = ticks_add(t, (120000 if radar_ask is None else 5000) if not ok else 0 if radar_missing() else RADAR_EVERY_MS)
+            else:
+                tgap = TICKER_FAST_MS if len(quotes) < len(TICKER_FLAT) else TICKER_EVERY_MS
+                next_tick = ticks_add(t, tgap if ok else 180000)
 
     # ----- Wi-Fi + online data (fetches right after a CO2 sample) -----
     if USE_WIFI:
@@ -1655,20 +2318,13 @@ while True:
                 except OSError:
                     pass
                 wifi_connect()
-        elif (sampled or prev_state == ERROR) and ONLINE_FETCH:
-            if ticks_diff(now, next_clock) >= 0:
-                ok = run_fetch("clock", sync_clock)
-                next_clock = ticks_add(ticks_ms(), NTP_EVERY_MS if ok else 60000)
-            elif ticks_diff(now, next_wx) >= 0:
-                ok = run_fetch("weather", fetch_weather)
-                next_wx = ticks_add(ticks_ms(), WX_EVERY_MS if ok else 60000)
-            elif ticks_diff(now, next_news) >= 0:
-                ok = run_fetch("news", fetch_news)
-                next_news = ticks_add(ticks_ms(), NEWS_EVERY_MS if ok else 120000)
-            elif ticks_diff(now, next_tick) >= 0:
-                ok = run_fetch("ticker", fetch_ticker)
-                tgap = TICKER_FAST_MS if len(quotes) < len(TICKER_FLAT) else TICKER_EVERY_MS
-                next_tick = ticks_add(ticks_ms(), tgap if ok else 180000)
+        elif (sampled or prev_state == ERROR) and ONLINE_FETCH and job is None and (    # encryption still stops the screen for a moment
+                page == P_CO2 and old_buf is None or night or radar_ask is not None):
+            for job_name, due, fn in (("clock", next_clock, sync_clock), ("weather", next_wx, fetch_weather), ("news", next_news, fetch_news),
+                                      ("radar", next_radar, fetch_radar), ("verse", next_verse if verse_art else ticks_add(now, 1000), fetch_verse), ("ticker", next_tick, fetch_ticker)):
+                if ticks_diff(now, due) >= 0 and (job_name != "radar" or radar_ask is not None or not is_night(now)):
+                    job = fetch_steps(job_name, fn)
+                    break
 
     if USE_WIFI and ticks_diff(now, next_rssi) >= 0:
         next_rssi = ticks_add(now, 5000)
@@ -1726,7 +2382,14 @@ while True:
 
     # ----- page rotation (only CO2 and its graph when air is bad) -----
     bad_air = state == RUN and co2 >= CO2_HIGH
-    if state == WARMUP or alarm_on or (bad_air and page not in (P_CO2, P_GRAPH)):
+    if alarm_on:
+        radar_ask = None
+    if radar_ask is not None:
+        if not radar_ready(now) and ticks_diff(now, radar_ask) < 30000:
+            page_t0 = now
+        elif ticks_diff(now, page_t0) >= SHOW_MS[P_RADAR] or not radar_ready(now):
+            radar_ask, page, page_t0 = None, P_CO2, now
+    elif state == WARMUP or alarm_on or (bad_air and page not in (P_CO2, P_GRAPH)):
         page, arg, page_t0 = P_CO2, 0, now
         del queue[:]
     elif ticks_diff(now, page_t0) >= SHOW_MS[page]:
@@ -1740,6 +2403,10 @@ while True:
                 queue.append((P_RAIN, 0))
             if wx:
                 queue.append((P_WX, 0))
+            if radar_ready(now) and ((radar_rain or 0) >= 8 or cycles % NEWS_EVERY_CYCLES == 1):
+                queue.append((P_RADAR, 0))
+            if verse and cycles % VERSE_EVERY_CYCLES == 1:
+                queue.extend((P_VERSE, i) for i in range(len(verse[1])))
             if cycles % NEWS_EVERY_CYCLES == 0:
                 if news:
                     queue.extend((P_NEWS, i) for i in range(len(news)))
@@ -1755,7 +2422,9 @@ while True:
     # ----- draw -----
     if ticks_diff(now, last_frame) >= (100 if old_buf is None else 20):
         last_frame = now
-        if state == WARMUP:
+        if radar_ask is not None:
+            safe(draw_radar, now)
+        elif state == WARMUP:
             safe(draw_warmup, now, start)
         elif night:
             safe(draw_night, state)
@@ -1765,17 +2434,21 @@ while True:
             safe(draw_weather, now)
         elif page == P_RAIN:
             safe(draw_rain, now)
+        elif page == P_RADAR:
+            safe(draw_radar, now)
         elif page == P_FEST:
             safe(draw_fest, now)
         elif page == P_NEWS:
             safe(draw_news, now, arg)
         elif page == P_TICK:
             safe(draw_ticker, now, arg)
+        elif page == P_VERSE:
+            safe(draw_verse, now, arg)
         elif state == RUN:
             safe(draw_run, now, co2, temp, hum, pres, age)
         else:
             safe(draw_fallback, now, age)
-        safe(present, now, (state, page, arg))
+        safe(present, now, (state, page, arg if page != P_VERSE else 0))      # the pillars stay for the next part
         inv = state == RUN and alarm_on and (now // 500) % 2 == 1
         if inv != inverted:
             safe(oled.invert, inv)

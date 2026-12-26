@@ -6,7 +6,8 @@ WIFI_NETWORKS = (
     ("", ""),
 )
 
-LAT, LON = 52.37, 4.90          # location for the weather
+LAT, LON = 52.37, 4.90          # location for the weather and the rain radar
 TZ = "Europe%2FAmsterdam"
+RADAR_KM = 45                    # width of the radar map in km (30 to 90)
 
 FINNHUB_KEY = ""                # optional, free key from finnhub.io/register
