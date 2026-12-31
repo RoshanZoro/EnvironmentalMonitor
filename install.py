@@ -58,7 +58,7 @@ else:
 print("copying the firmware")
 shutil.copyfile(here / "firmware.uf2", drive + "firmware.uf2")
 
-files = [here / "config.py", here / "main.py", here / "sky.bin", here / "verse.bin", here / "fonts" / "font5x8.bin",
+files = [here / "config.py", here / "main.py", here / "sky.bin", here / "sound.bin", here / "verse.bin", here / "fonts" / "font5x8.bin",
          *here.glob("radar_map.bin")]
 clean = "import os\nfor f in ('co2.py', 'co2.mpy', 'sky.mpy'):\n if f in os.listdir(): os.remove(f)"
 for _ in range(8):

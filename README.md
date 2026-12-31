@@ -24,7 +24,7 @@ A MicroPython project that monitors **CO₂, temperature, humidity, and pressure
 - ✅ Star map with constellations, planets, nebulae and galaxies above your horizon.
 - ✅ Cards for planets, meteor showers and the aurora that only appear when it is dark and clear enough to see them.
 - ✅ List of coming sky events until 2036, such as eclipses.
-- ✅ Holiday screens, snow, and a countdown with fireworks at New Year.
+- ✅ Holiday screens, snow, and a countdown with fireworks and sound at New Year.
 - ✅ Restarts the CO₂ sensor when it stops responding, and keeps the clock and online pages running meanwhile.
 - ✅ Custom PCB and 3D-printable housing.
 
@@ -247,7 +247,7 @@ In night mode the clock gets an extra line when meteors or the aurora are visibl
 
 ![New Year](new-year.gif)
 
-The countdown starts at 23:59 and the fireworks last 10 minutes, in night mode too. There is no sound.
+The countdown starts at 23:59 and the fireworks last 10 minutes, in night mode too. The screen goes to full brightness for it. The buzzer beeps the last three seconds and then plays about 14 seconds of whistles, bangs and crackle that match the rockets on the screen. Press the button to stop the sound.
 
 ---
 
@@ -262,6 +262,7 @@ The settings are at the top of `co2.py`. Run `python install.py --build` after a
 * Change how often each **page** appears with `CHANCE`. 0 turns a page off.
 * Change how many **clouds** still count as clear with `CLOUDS_MAX` in `sky.py`.
 * Change the pillars and grapes in `verse_art.py`. Run it afterwards to rebuild `verse.bin` (needs `numpy`).
+* Turn off the New Year sound with `NEW_YEAR_SOUND = False`. To change it, edit `sound_art.py` and run it to rebuild `sound.bin`.
 * Turn off the holiday screens with `FESTIVE = False`, or the online pages with `USE_WIFI = False`.
 * Change the board or housing by editing `dims.py`. Then run `pcb/make_board.py` with KiCad's own Python, and `case/case.py` with a Python that has CadQuery.
 

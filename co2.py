@@ -2,7 +2,7 @@ from array import array
 from binascii import a2b_base64
 from machine import Pin, I2C, SoftI2C, PWM
 from time import sleep, sleep_ms, ticks_ms, ticks_diff, ticks_add
-import deflate, errno, gc, io, json, uctypes, math, micropython, random, framebuf, select, socket, network
+import deflate, errno, gc, io, json, uctypes, math, micropython, random, framebuf, select, socket, network, struct
 import time as _t
 try:
     import ntptime
@@ -95,6 +95,7 @@ EU_DST = True                    # +1 h between last Sunday of March and last Su
 STATUS_EVERY_MS = 60000          # console status summary interval
 FESTIVE = True                   # holiday screens and snow (needs the NTP clock)
 NEW_YEAR_MIN = 10                # minutes of fireworks after midnight on 1 January, also in night mode
+NEW_YEAR_SOUND = True            # countdown beeps and 15 s of fireworks on the buzzer, once at midnight
 FESTIVE_TEST = None              # preview a theme any day: "newyear2027" "xmas" "yule" "advent3" "epiphany" "palm"
                                  # "goodfri" "easter" "eggs" "ascension" "pentecost"
 
@@ -261,7 +262,65 @@ def ack_beep():
     beep(600, 45, ACK_VOL)
 
 
+boom = boom_t = None         # New Year's sound: (launch times, pitch, level, DMA channels), start time
+BOOM_MS = 17500
+
+
+def boom_load():
+    global boom
+    if rp2 is None:
+        return
+    boom = ()
+    gc.collect()
+    try:
+        with open("sound.bin", "rb") as f:
+            k, n = struct.unpack("<HH", f.read(4))
+            launch = struct.unpack("<%dH" % k, f.read(2 * k))
+            pitch, level = bytearray(2 * n), bytearray(2 * n)
+            f.readinto(pitch)
+            f.readinto(level)
+    except (OSError, MemoryError) as e:
+        log("BUZZER", "no New Year's sound:", e)
+        return
+    boom = launch, pitch, level, []
+    log("BUZZER", "New Year's sound ready, free", gc.mem_free())
+
+
+def boom_start(now):
+    """The PWM hardware plays the tables: slices 6 and 7 tick 400 times a second, DMA then sets pitch and level."""
+    global boom_t
+    from machine import mem32
+    launch, pitch, level, dma = boom
+    buzzer.duty_u16(0)
+    mem32[0x4005002C] = 64 << 4
+    for i, (table, reg) in enumerate(((pitch, 0x40050038), (level, 0x40050034))):
+        s = 0x40050078 + 20 * i
+        mem32[s], mem32[s + 4], mem32[s + 8], mem32[s + 16] = 0, 16 << 4, 0, 125000000 // 16 // 400 - 1
+        d = rp2.DMA()
+        dma.append(d)
+        d.config(read=table, write=reg, count=len(table) // 2, trigger=True,
+                 ctrl=d.pack_ctrl(size=1, inc_write=False, treq_sel=30 + i, chain_to=d.channel))
+    mem32[0x400500A0] |= 0xC0
+    boom_t = now
+    log("BUZZER", "New Year's sound")
+
+
+def boom_stop():
+    global boom, boom_t
+    if boom_t is None:
+        return
+    from machine import mem32
+    mem32[0x40050078] = mem32[0x4005008C] = 0
+    for d in boom[3]:
+        d.active(0)
+        d.close()
+    boom = boom_t = None
+    buzzer.freq(2000)
+    buzzer.duty_u16(0)
+
+
 def alarm_sound():
+    boom_stop()
     play(((3200, 100), (0, 40)) * 6, ALARM_VOL)
 
 
@@ -2260,11 +2319,19 @@ def firework(seed, t):
 
 def draw_new_year(now, year):
     oled.fill(0)
-    for i in range(6):
-        t = now + 433 * i
-        firework(6 * (t // 2600) + i, t % 2600)
-    if ticks_diff(now, page_t0 if midnight is None else 0) % 9000 > 5500:
-        return
+    if boom_t is not None:
+        t = ticks_diff(now, boom_t)
+        for i, a in enumerate(boom[0]):
+            if a <= t < a + 2600:
+                firework(7 * i + 3, t - a)
+        if 7500 < t < 14500:
+            return
+    else:
+        for i in range(6):
+            t = now + 433 * i
+            firework(6 * (t // 2600) + i, t % 2600)
+        if ticks_diff(now, page_t0 if midnight is None else 0) % 9000 > 5500:
+            return
     s = str(year)
     w = num_w(s)
     oled.fill_rect(62 - w // 2, 18, w + 4, 26, 0)
@@ -2465,7 +2532,9 @@ while True:
         last_btn_poll = now
         pressed = not snooze_btn.value() or bootsel_pressed()
         if pressed and not btn_was:
-            if alarm_on:
+            if boom_t is not None:
+                boom_stop()
+            elif alarm_on:
                 alarm_snooze(now)
             elif radar_ask is not None:
                 radar_ask, page, page_t0 = None, P_CO2, now
@@ -2567,6 +2636,13 @@ while True:
 
     midnight = new_year_s()
     party = midnight is not None and midnight >= -60 and not alarm_on
+    if party and NEW_YEAR_SOUND and BUZZER_ENABLED:
+        if boom is None and -50 <= midnight < -5:
+            safe(boom_load)
+        elif boom and boom_t is None and -3 <= midnight < 0:
+            safe(boom_start, now)
+    if boom_t is not None and ticks_diff(now, boom_t) > BOOM_MS:
+        boom_stop()
     night = is_night(now) and not (alarm_on and state == RUN) and not party
     led_scale = NIGHT_LED if night else DAY_LED
     want = NIGHT_OLED if night else DAY_OLED
