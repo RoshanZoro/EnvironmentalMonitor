@@ -3,7 +3,7 @@
 
 ![Python](https://img.shields.io/badge/Python-MicroPython-blue?logo=python) ![Platform](https://img.shields.io/badge/Platform-Raspberry%20Pi%20Pico%20W-green?logo=raspberry-pi) ![License](https://img.shields.io/badge/License-MIT-yellow)
 
-A MicroPython project that monitors **CO₂, temperature, humidity, and pressure** in a room. A Raspberry Pi Pico W reads an **SCD4x CO₂ sensor** and a **BME280**, and shows the values on a **128x64 SSD1306 OLED**. Over Wi-Fi it also shows the time, weather, a rain radar, news headlines, market prices and a daily Bible verse. The repo includes a PCB and a 3D-printable housing.
+A MicroPython project that monitors **CO₂, temperature, humidity, and pressure** in a room. A Raspberry Pi Pico W reads an **SCD4x CO₂ sensor** and a **BME280**, and shows the values on a **128x64 SSD1306 OLED**. Over Wi-Fi it also shows the time, weather, a rain radar, news headlines, market prices and a daily Bible verse. For your location it shows the moon, the stars, and when you can see planets, meteors or the aurora. The repo includes a PCB and a 3D-printable housing.
 
 ![Housing](case/housing-front.png)
 
@@ -20,7 +20,11 @@ A MicroPython project that monitors **CO₂, temperature, humidity, and pressure
 - ✅ Clock, weather, rain warning, news and market prices over Wi-Fi.
 - ✅ Rain radar around your location, with a one-hour forecast and the rain at your spot in mm/h.
 - ✅ Bible verse of the day between Roman pillars.
-- ✅ Holiday screens and snow.
+- ✅ Moon phase with the tilt you see from your location, plus rise and set times.
+- ✅ Star map with constellations, planets, nebulae and galaxies above your horizon.
+- ✅ Cards for planets, meteor showers and the aurora that only appear when it is dark and clear enough to see them.
+- ✅ List of coming sky events until 2036, such as eclipses.
+- ✅ Holiday screens, snow, and a countdown with fireworks at New Year.
 - ✅ Restarts the CO₂ sensor when it stops responding, and keeps the clock and online pages running meanwhile.
 - ✅ Custom PCB and 3D-printable housing.
 
@@ -99,9 +103,9 @@ Like the PCB, it has not been printed yet. The STEP files are included, and `cas
 
 ## 🛠️ Software Requirements
 
-- **MicroPython** firmware for the Pico W installed on the board ([Download here](https://micropython.org/download/RPI_PICO_W/)). Tested with version 1.26.1.
-- Python on your computer with `mpremote` and `mpy-cross`
-- MicroPython libraries, included in `drivers`:
+- Python on your computer with `mpremote`
+- `firmware.uf2` from this repo. It is **MicroPython 1.26.1** for the Pico W with the program already inside.
+- MicroPython libraries, included in `drivers` and in the firmware:
   - `scd4x.py`: SCD4x CO₂ sensor driver
   - `bme280.py`: BME280 sensor driver
   - `ssd1306.py`: OLED driver
@@ -110,26 +114,28 @@ Like the PCB, it has not been printed yet. The STEP files are included, and `cas
 
 ## 💾 Installation
 
-1. Install MicroPython on your Raspberry Pi Pico W.
-2. Connect the sensors and OLED as described in the wiring section.
-3. Copy `config.example.py` to `config.py` and fill in your Wi-Fi, your location and, if you want, a free [Finnhub](https://finnhub.io/register) key. Git ignores `config.py`, so your passwords stay on your computer.
-4. Install the tools and upload everything to the Pico:
+1. Connect the sensors and OLED as described in the wiring section.
+2. Copy `config.example.py` to `config.py` and fill in your Wi-Fi, your location and, if you want, a free [Finnhub](https://finnhub.io/register) key. Git ignores `config.py`, so your passwords stay on your computer.
+3. Hold the BOOTSEL button on the Pico while you plug it in.
+4. Install the tool and upload everything:
 ```
 
-pip install mpremote mpy-cross==1.26.1.post2
+pip install mpremote
 python install.py
 
 ```
 5. The monitor starts by itself, now and every time it gets power.
 
-`install.py` compiles `co2.py` on your computer first. Compiling it on the Pico fragments the memory, and HTTPS requests then fail. The `mpy-cross` version has to match your MicroPython version.
+`install.py` draws the radar map for your location, copies the firmware and then your settings. For an update you don't need the BOOTSEL button.
+
+The program is part of the firmware because it is too big to load into the Pico's memory. From flash it leaves about 115 KB free. To put your own changes on the Pico, run `python install.py --build`. That builds the firmware on Linux or in WSL on Windows, and downloads about 300 MB of tools the first time.
 
 ---
 
 ## 🔄 Usage
 
 1. **Power On:** The OLED shows a warm-up screen until the SCD4x gives its first reading.
-2. **Measurement Display:** Once the sensors are ready, the OLED shows the CO₂ value with temperature, humidity and pressure. The other pages take turns in between. When the air gets worse than 1200 ppm, only the CO₂ page and its graph stay.
+2. **Measurement Display:** Once the sensors are ready, the OLED shows the CO₂ value with temperature, humidity and pressure. In between it shows one other page, picked at random. A page that was just shown has to wait. When the air gets worse than 1200 ppm, only the CO₂ page and its graph stay.
 
 | CO₂ | Screen | LED | Sound |
 |-----|--------|-----|-------|
@@ -176,8 +182,8 @@ CO2_CLEAR = 4500             # alarm ends below this
 2. Average temperature and humidity, and correct CO₂ for the air pressure.
 3. Restart the sensor if no reading arrives for 8 seconds.
 4. Update the alarm, LED and snooze button.
-5. Keep Wi-Fi connected, and download weather, radar, news, prices or the verse when they are due. Downloads run in small steps, so the screen keeps moving.
-6. Pick the page to show and draw it.
+5. Keep Wi-Fi connected, and download weather, radar, news, prices, the verse or the aurora forecast when they are due. Downloads run in small steps, so the screen keeps moving.
+6. Pick the page to show and draw it. The sky pages are in `sky.py`.
 
 ---
 
@@ -198,7 +204,7 @@ flowchart TD
     J -- Yes --> K[Restart sensor]
     J -- No --> I
     K --> I
-    I --> L[Fetch weather, radar, news, prices or verse if due]
+    I --> L[Fetch online data if due]
     L --> M[Draw page on OLED]
     M --> D
 ```
@@ -215,25 +221,46 @@ flowchart TD
 
 The radar plays the last 20 minutes and then the coming hour. It works out how fast the rain moves from the last three radar pictures and moves it along, so the forecast is an estimate. Checkered areas are light rain, solid areas are heavier rain. Next to the time is the rain at your location.
 
-`install.py` draws the map for your location the first time you run it.
-
 ### 📖 Verse of the Day
 
 ![Verse of the day](verse.gif)
 
 Long verses continue on a second page.
 
+### 🌙 Moon, Stars and Planets
+
+![Moon, stars, planets, meteors and aurora](sky.gif)
+
+The Pico calculates all positions itself. Compared with the PyEphem library, planets and the moon are within 0.2 degrees, and rise and set times within a minute.
+
+- **Moon:** tilted the way you see it. In the southern hemisphere it is upside down.
+- **Stars:** the view turns along the horizon and draws the constellations it passes. During the day it shows the coming night.
+- **Planets:** a card appears when Mercury, Venus, Mars, Jupiter or Saturn is visible now or within the hour. It has to be dark enough, the planet at least 7 degrees up, and the forecast at most 60% clouds.
+- **Meteors:** a card appears around the peak of eight yearly showers. The number per hour is an estimate for a sky with town lights.
+- **Aurora:** a card appears when the magnetic storm is strong enough for your latitude. The limit is a rule of thumb.
+
+In night mode the clock gets an extra line when meteors or the aurora are visible.
+
+> ⚠️ Note: The eclipses and close meetings in the events list were calculated for the Netherlands. For another place, change `OBSERVER` in `sky_art.py` and run it.
+
+### 🎆 New Year
+
+![New Year](new-year.gif)
+
+The countdown starts at 23:59 and the fireworks last 10 minutes, in night mode too. There is no sound.
+
 ---
 
 ## 🔧 Customization
 
-The settings are at the top of `co2.py`. Run `python install.py` again after a change.
+The settings are at the top of `co2.py`. Run `python install.py --build` after a change. For `config.py` alone, `python install.py` is enough.
 
 * Change the **CO₂ levels** with `CO2_OK`, `CO2_HIGH`, `CO2_BAD` and `CO2_UNSAFE`.
 * Change the **night hours** with `NIGHT_START` and `NIGHT_END`.
 * Pick your own **news feed** with `NEWS_URL` and your own **stocks** with `TICKER_PAGES`.
 * Change the **width of the radar map** with `RADAR_KM` in `config.py`.
-* Change how often the **news** and the **verse** appear with `NEWS_EVERY_CYCLES` and `VERSE_EVERY_CYCLES`.
+* Change how often each **page** appears with `CHANCE`. 0 turns a page off.
+* Change how many **clouds** still count as clear with `CLOUDS_MAX` in `sky.py`.
 * Change the pillars and grapes in `verse_art.py`. Run it afterwards to rebuild `verse.bin` (needs `numpy`).
 * Turn off the holiday screens with `FESTIVE = False`, or the online pages with `USE_WIFI = False`.
 * Change the board or housing by editing `dims.py`. Then run `pcb/make_board.py` with KiCad's own Python, and `case/case.py` with a Python that has CadQuery.
@@ -246,6 +273,10 @@ The settings are at the top of `co2.py`. Run `python install.py` again after a c
 - Radar pictures: [RainViewer](https://www.rainviewer.com)
 - Map data: © [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors
 - Bible verse: [OurManna](https://ourmanna.com)
+- Aurora forecast: [NOAA Space Weather Prediction Center](https://www.swpc.noaa.gov)
+- Moon and planet surfaces: [Solar System Scope](https://www.solarsystemscope.com/textures/) (CC BY 4.0), scaled down and converted to 1-bit
+- Stars and constellation lines: [d3-celestial](https://github.com/ofrohn/d3-celestial) by Olaf Frohn (BSD 3-Clause)
+- Firmware: [MicroPython](https://micropython.org) (MIT) and the libraries in it. Their licenses are in the `licenses` folder.
 - Fonts: [Spleen](https://github.com/fcambus/spleen) by Frederic Cambus (BSD 2-Clause) and Adobe Times from the X11 fonts. Their licenses are in the `fonts` folder.
 
 ---

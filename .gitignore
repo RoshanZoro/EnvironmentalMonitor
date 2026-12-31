@@ -6,3 +6,4 @@ case/models/
 pcb/gerbers/
 pcb/drc.json
 *.kicad_prl
+sky-src/

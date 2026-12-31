@@ -41,6 +41,8 @@ WX_EVERY_MS = 15 * 60 * 1000
 NEWS_EVERY_MS = 10 * 60 * 1000
 NEWS_COUNT = 3
 VERSE_URL = "https://beta.ourmanna.com/api/v1/get?format=json&order=daily"      # Bible verse of the day
+KP_URL = "https://services.swpc.noaa.gov/products/noaa-planetary-k-index-forecast.json"     # aurora
+KP_EVERY_MS = 30 * 60 * 1000
 VERSE_EVERY_MS = 2 * 60 * 60 * 1000
 RADAR_API = "https://api.rainviewer.com/public/weather-maps.json"
 RADAR_EVERY_MS = 5 * 60 * 1000   # look for a new picture (there is one every 10 minutes)
@@ -65,8 +67,6 @@ TICKER_PAGES = (
 )
 GRAPH_STEP_MS = 90 * 1000        # one graph column per 90 s: 120 columns = 3 hours
 SLIDE_MS = 350                   # page slide animation, 0 = off
-NEWS_EVERY_CYCLES = 3        # show headlines every Nth screen cycle
-VERSE_EVERY_CYCLES = 2       # same for the Bible verse
 
 NIGHT_START, NIGHT_END = 22, 7   # night mode from 22:00 to 07:00 (local time)
 NIGHT_LED = 0.03                 # LED brightness at night (0-1)
@@ -94,18 +94,26 @@ STD_OFFSET = 3600                # standard time offset from UTC in seconds (NL 
 EU_DST = True                    # +1 h between last Sunday of March and last Sunday of October
 STATUS_EVERY_MS = 60000          # console status summary interval
 FESTIVE = True                   # holiday screens and snow (needs the NTP clock)
-FESTIVE_TEST = None              # preview a theme any day: "xmas" "yule" "advent3" "epiphany" "palm"
+NEW_YEAR_MIN = 10                # minutes of fireworks after midnight on 1 January, also in night mode
+FESTIVE_TEST = None              # preview a theme any day: "newyear2027" "xmas" "yule" "advent3" "epiphany" "palm"
                                  # "goodfri" "easter" "eggs" "ascension" "pentecost"
 
 WARMUP, RUN, ERROR = 0, 1, 2
 P_CO2, P_WX, P_RAIN, P_NEWS, P_FEST, P_TICK, P_GRAPH, P_RADAR, P_VERSE = 0, 1, 2, 3, 4, 5, 6, 7, 8
-SHOW_MS = {P_CO2: 40000, P_WX: 7000, P_RAIN: 6000, P_NEWS: 8000, P_FEST: 8000, P_TICK: 6000,
+P_MOON, P_PLANET, P_STARS, P_EVENTS, P_METEORS, P_AURORA = 9, 10, 11, 12, 13, 14
+SHOW_MS = {P_CO2: 25000, P_WX: 7000, P_RAIN: 6000, P_NEWS: 8000, P_FEST: 8000, P_TICK: 6000,
            P_GRAPH: 8000, P_RADAR: 14000, P_VERSE: 12000}
+# After every CO2 page one other page is picked at random. Higher number = more often, 0 = never.
+# A page that was not shown for a while gets a better chance, one that was just shown hardly any.
+CHANCE = {P_WX: 12, P_RAIN: 25, P_GRAPH: 10, P_RADAR: 8, P_VERSE: 7, P_FEST: 20, P_NEWS: 9, P_TICK: 7,
+          P_MOON: 8, P_PLANET: 14, P_STARS: 8, P_EVENTS: 7, P_METEORS: 14, P_AURORA: 25}
+FEST_EVERY_MS = 60 * 60 * 1000       # holiday screen at most this often
+RADAR_RAIN_CHANCE = 25       # radar while there is rain around
 
 WX_URL = ("https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}"
           "&current=temperature_2m,weather_code,is_day"
-          "&hourly=precipitation_probability&daily=uv_index_max"
-          "&timezone={}&forecast_days=1").format(LAT, LON, TZ)
+          "&hourly=precipitation_probability,cloud_cover&daily=uv_index_max"
+          "&timezone={}&forecast_days=2").format(LAT, LON, TZ)
 
 # ================= HARDWARE =================
 i2c = I2C(0, scl=Pin(1), sda=Pin(0), freq=100000)
@@ -131,7 +139,8 @@ boot = ticks_ms()
 stats = {"samples": 0, "stalls": 0, "idle": 0, "restarts": 0, "scd_err": 0, "crc": 0,
          "bme_err": 0, "oled_err": 0, "weather_ok": 0, "weather_fail": 0,
          "news_ok": 0, "news_fail": 0, "clock_ok": 0, "clock_fail": 0, "ticker_ok": 0, "ticker_fail": 0,
-         "radar_ok": 0, "radar_fail": 0, "verse_ok": 0, "verse_fail": 0}
+         "radar_ok": 0, "radar_fail": 0, "verse_ok": 0, "verse_fail": 0,
+         "aurora_ok": 0, "aurora_fail": 0}
 t_fetch = t_bme = None                 # ticks of last fetch end / BME read
 wifi_was = None
 http_bytes = 0
@@ -608,6 +617,9 @@ def fetch_weather():
         "date": tm[:10],
         "t0": ticks_ms(),
     }
+    if sky:
+        midnight0 = _t.mktime((int(tm[:4]), int(tm[5:7]), int(tm[8:10]), 0, 0, 0, 0, 0)) - d["utc_offset_seconds"]
+        sky.clouds = int(midnight0), bytes(int(c or 0) for c in d["hourly"]["cloud_cover"])
     r_txt = ("{:02d}:00-{:02d}:00 {}%".format(rain["start"], rain["end"] % 24, rain["peak"])
              if rain else "none")
     return "{}C code {} UV {} rain {}".format(wx["temp"], wx["code"], wx["uv"], r_txt)
@@ -689,6 +701,43 @@ def fetch_verse():
         raise ValueError("no verse")
     verse = (d["reference"], verse_layout(text))
     return "{}, {} pages".format(verse[0], len(verse[1]))
+
+
+def fetch_aurora():
+    """Strength of the magnetic storm per 3 hours. The list starts a week ago: only keep what is still to come."""
+    global http_bytes
+    s = yield from http_open(KP_URL)
+    now, first, kp, buf, http_bytes = int(_t.time()), None, bytearray(), b"", 0
+    try:
+        while True:
+            d = yield from net_read(s, 512)
+            if not d:
+                break
+            if not http_bytes and d[9:12] != b"200":
+                raise HTTPError(str(d[9:12]))
+            http_bytes += len(d)
+            buf += d
+            while True:
+                a = buf.find(b'"time_tag":"')
+                b = buf.find(b"}", a)
+                if a < 0 or b < 0:
+                    break
+                q = buf[a + 12:b].decode()
+                buf = buf[b + 1:]
+                t = int(_t.mktime((int(q[:4]), int(q[5:7]), int(q[8:10]), int(q[11:13]), 0, 0, 0, 0)))
+                if t + 10800 > now:
+                    k = q.index('"kp":') + 5
+                    first = first or t
+                    kp.append(int(float(q[k:q.index(",", k)]) * 10 + 0.5))
+            yield
+    finally:
+        s.close()
+        s = None
+        gc.collect()
+    if not kp:
+        raise ValueError("no forecast")
+    sky.kp = first, bytes(kp)
+    return "{} periods, now Kp {}, highest {}".format(len(kp), kp[0] / 10, max(kp) / 10)
 
 
 quotes = {}                                # Yahoo symbol -> (price, % change vs previous close)
@@ -798,6 +847,7 @@ def radar_reserve():
     global radar_unzip
     radar_unzip = None
     gc.collect()
+    gc.threshold(-1)                       # else it cleans up again after every second block
     fill = [None] * 40
     n = 0
     try:
@@ -824,6 +874,7 @@ def radar_reserve():
     except MemoryError:
         fill = None
         log("RADAR", "no 32 KB in one piece, free", gc.mem_free())
+    gc.threshold(8192)
 
 
 gc.threshold(8192)       # without it new values spread out over all free memory, and no 32 KB stay together
@@ -1424,6 +1475,7 @@ def draw_warmup(now, start):
 
 
 bme_fb = None
+scd_fault = "No new data"
 
 
 def draw_fallback(now, age):
@@ -1439,7 +1491,7 @@ def draw_fallback(now, age):
         oled.text("BME280 no data", 0, 20)
     if co2 is not None:
         oled.text("Last {}ppm {}m".format(co2, min(age // 60000, 99)), 0, 44)
-    ctext("Press power wire" if (now // 1500) % 2 else "Retrying...", 55)
+    ctext(scd_fault if (now // 1500) % 2 else "Retrying...", 55)
 
 
 bar_w = 0.0
@@ -1598,6 +1650,9 @@ def draw_night(state):
     oled.fill(0)
     ctext(tstr(), 20)
     ctext("{} ppm".format(co2) if state == RUN else "CO2 offline", 36)
+    s = sky.hint() if sky and clock_set else None
+    if s:
+        ctext(s, 54)
 
 
 def draw_weather(now):
@@ -1799,6 +1854,78 @@ def draw_ticker(now, idx):
             oled.text(v, x, y, 1)
 
 
+# ================= SKY: MOON, PLANETS, STARS (sky.py) =================
+try:
+    import sky as _sky
+    sky = _sky.Sky(oled, small_font, radar_buf, LAT, LON, tz_offset)
+    SHOW_MS.update((P_MOON + i, ms) for i, ms in enumerate(_sky.SHOW_MS))
+except (ImportError, OSError, ValueError) as e:
+    sky = None
+    log("SKY", "no sky pages:", e)
+
+
+def sky_open(p):
+    t0 = ticks_ms()
+    try:
+        sky.open(p - P_MOON, int(_t.time()))
+        log("SKY", "page", p - P_MOON, "ready in", ticks_diff(ticks_ms(), t0), "ms | heap", gc.mem_free())
+        return True
+    except Exception as e:
+        log("SKY", "page", p - P_MOON, "failed:", type(e).__name__, e)
+        return False
+
+
+# ================= PAGE CHOICE =================
+fest_t = None
+page_seen = {}                             # page -> turn in which it was last shown
+
+
+def pick_page(now, turn):
+    """The next pages to show: one page, or all parts of the verse."""
+    global fest_t
+    can = []
+    if len(graph) >= 8:
+        can.append(P_GRAPH)
+    if theme_now()[0] and (fest_t is None or ticks_diff(now, fest_t) > FEST_EVERY_MS):
+        can.append(P_FEST)
+    if wx:
+        can.append(P_WX)
+        if rain_soon(now):
+            can.append(P_RAIN)
+    if radar_ready(now):
+        can.append(P_RADAR)
+    if verse:
+        can.append(P_VERSE)
+    if news:
+        can.append(P_NEWS)
+    if quotes:
+        can.append(P_TICK)
+    if sky and clock_set and not (job is not None and job_name == "radar"):      # they share radar_buf
+        can.extend((P_MOON, P_STARS, P_EVENTS))
+        try:
+            can.extend(p for p, ok in zip((P_PLANET, P_METEORS, P_AURORA), sky.look()) if ok)
+        except Exception as e:
+            log("SKY", "check failed:", type(e).__name__, e)
+    best, p = 0, None
+    for q in can:
+        c = RADAR_RAIN_CHANCE if q == P_RADAR and (radar_rain or 0) >= 8 else CHANCE[q]
+        c *= min(30, turn - page_seen.get(q, turn - 12)) * random.randrange(40, 160)
+        if c > best and turn - page_seen.get(q, -9) > 1:
+            best, p = c, q
+    if p is None or p >= P_MOON and not sky_open(p):
+        return []
+    page_seen[p] = turn
+    if p == P_FEST:
+        fest_t = now
+    if p == P_VERSE:
+        return [(p, i) for i in range(len(verse[1]))]
+    if p == P_NEWS:
+        return [(p, random.randrange(len(news)))]
+    if p == P_TICK:
+        return [(p, random.choice([i for i, (_, rows) in enumerate(TICKER_PAGES) if any(r[1] in quotes for r in rows)]))]
+    return [(p, 0)]
+
+
 # ================= FESTIVE: HOLIDAYS + SNOW =================
 def easter(y):
     """Gregorian Easter Sunday -> (month, day)."""
@@ -1826,6 +1953,8 @@ def theme_for(y, m, d):
     """Holiday theme for a date -> (name, arg). arg = candles for advent."""
     if m == 12 and 24 <= d <= 26:
         return "xmas", 0
+    if m == 1 and d == 1:
+        return "newyear", y
     if (m == 12 and d >= 27) or (m == 1 and d <= 5):
         return "yule", 0
     if m == 1 and d == 6:
@@ -1856,6 +1985,8 @@ def theme_now():
     if not FESTIVE:
         return None, 0
     if FESTIVE_TEST:
+        if FESTIVE_TEST.startswith("newyear"):
+            return "newyear", int(FESTIVE_TEST[7:])
         if FESTIVE_TEST[-1].isdigit():
             return FESTIVE_TEST[:-1], int(FESTIVE_TEST[-1])
         return FESTIVE_TEST, 0
@@ -1917,7 +2048,7 @@ def slide(now, key):
 
 def present(now, key):
     """Overlay effects, then push the frame to the display."""
-    n = 0 if night or page in (P_RADAR, P_VERSE) else SNOW.get(theme_now()[0], 0)     # snow would look like rain
+    n = 0 if night or midnight is not None or (page in (P_RADAR, P_VERSE) or page >= P_MOON) else SNOW.get(theme_now()[0], 0)     # snow would look like rain or stars
     if n:
         draw_snow(n)
     elif flakes:
@@ -2096,11 +2227,82 @@ def draw_pentecost(now):
     ctext("Pentecost", 56)
 
 
+SPARKS = [(int(64 * math.cos(i * math.pi / 12)), int(64 * math.sin(i * math.pi / 12))) for i in range(24)]
+
+
+def firework(seed, t):
+    """One rocket: 700 ms up, then it bursts and falls."""
+    a = (seed * 1103515245 + 12345) & 0x7FFFFFFF
+    x0, y0, size, kind = 12 + (a >> 4) % 104, 8 + (a >> 11) % 26, 16 + (a >> 16) % 16, (a >> 21) % 3
+    if t < 700:
+        y = 63 - (63 - y0) * t * (1400 - t) // 490000
+        for i in range(4):
+            if i < 2 or (t // 50 + i) % 2:
+                oled.pixel(x0 + (i > 2), y + 2 * i, 1)
+        return
+    t -= 700
+    if t < 100:
+        disc(x0, y0, 3)
+    left = 1900 - t
+    r = size * (3610000 - left * left) // 3610000
+    fall = (16 if kind == 2 else 8) * t * t // 3610000
+    tail = r * (6 if kind == 2 else 4) // 8 if t < 900 else r - 1
+    for i, (dx, dy) in enumerate(SPARKS):
+        if t > 1100 and (i + t // 90) % 3:
+            continue
+        q = r // 2 if kind == 1 and i % 2 else r
+        x, y = x0 + dx * q // 64, y0 + dy * q // 64 + fall
+        if t < 900 and i % 2 == 0:
+            oled.line(x0 + dx * tail // 64, y0 + dy * tail // 64 + fall * 2 // 3, x, y, 1)
+        else:
+            oled.pixel(x, y, 1)
+
+
+def draw_new_year(now, year):
+    oled.fill(0)
+    for i in range(6):
+        t = now + 433 * i
+        firework(6 * (t // 2600) + i, t % 2600)
+    if ticks_diff(now, page_t0 if midnight is None else 0) % 9000 > 5500:
+        return
+    s = str(year)
+    w = num_w(s)
+    oled.fill_rect(62 - w // 2, 18, w + 4, 26, 0)
+    big_num(s, 64 - w // 2, 20)
+    oled.fill_rect(6, 48, 116, 12, 0)
+    ctext("Happy New Year", 50)
+
+
+def new_year_s():
+    """Seconds since midnight around New Year (negative = still to go), else None."""
+    lt = local_tuple() if FESTIVE else None
+    if not lt:
+        return None
+    if lt[1] == 12 and lt[2] == 31 and lt[3] == 23 and lt[4] >= 58:
+        return (lt[4] - 60) * 60 + lt[5]
+    return lt[4] * 60 + lt[5] if lt[1] == 1 and lt[2] == 1 and lt[3] == 0 and lt[4] < NEW_YEAR_MIN else None
+
+
+def draw_midnight(now, s):
+    if s >= 0:
+        draw_new_year(now, local_tuple()[0])
+        return
+    oled.fill(0)
+    n = str(-s)
+    k = 6 if s >= -10 else 4
+    big(n, 64 - 4 * k * len(n) + k // 2, 34 - 4 * k, k)
+    if s < -10:
+        ctext("Almost {}".format(local_tuple()[0] + 1), 2)
+    oled.fill_rect(0, 62, 128 * -s // 60, 2, 1)
+
+
 def draw_fest(now):
     th, n = theme_now()
     oled.fill(0)
     if th in ("xmas", "yule"):
         draw_tree(now, th)
+    elif th == "newyear":
+        draw_new_year(now, n)
     elif th == "advent":
         draw_wreath(now, n)
     elif th == "epiphany":
@@ -2167,7 +2369,7 @@ except (OSError, ValueError) as e:
 inverted = False
 last_poll = last_frame = 0
 start = last_sample = last_restart = ticks_ms()
-next_wx = next_news = next_verse = next_clock = next_radar = last_bme = ticks_ms()
+next_wx = next_news = next_verse = next_aurora = next_clock = next_radar = last_bme = ticks_ms()
 next_tick = ticks_add(ticks_ms(), 30000)
 next_status = ticks_add(ticks_ms(), STATUS_EVERY_MS)
 next_rssi = graph_t = ticks_ms()
@@ -2182,6 +2384,7 @@ btn_was = False
 radar_ask = None         # ticks of the button press that asked for the radar
 job = None               # download in progress
 night = False
+midnight = None          # seconds around New Year, see new_year_s
 last_btn_poll = ticks_ms()
 
 # ================= MAIN LOOP =================
@@ -2250,7 +2453,8 @@ while True:
             ticks_diff(now, last_sample) / 1000, info,
             "up" if wlan.isconnected() else "down",
             ago(t_fetch), ago(t_bme), gc.mem_free()))
-        idle = "IDLE" in info
+        idle = "IDLE" in info               # it only goes idle by itself when its supply voltage dropped too low
+        scd_fault = "Voltage dropped" if idle else "No sensor signal" if "MISSING" in info or "scan err" in info else "No new data"
         if idle:
             stats["idle"] += 1
         restart(idle)
@@ -2289,6 +2493,8 @@ while True:
                 next_news = ticks_add(t, NEWS_EVERY_MS if ok else 120000)
             elif job_name == "verse":
                 next_verse = ticks_add(t, VERSE_EVERY_MS if ok else 600000)
+            elif job_name == "aurora":
+                next_aurora = ticks_add(t, KP_EVERY_MS if ok else 600000)
             elif job_name == "radar":
                 next_radar = ticks_add(t, (120000 if radar_ask is None else 5000) if not ok else 0 if radar_missing() else RADAR_EVERY_MS)
             else:
@@ -2318,10 +2524,11 @@ while True:
                 except OSError:
                     pass
                 wifi_connect()
-        elif (sampled or prev_state == ERROR) and ONLINE_FETCH and job is None and (    # encryption still stops the screen for a moment
+        elif (sampled or prev_state == ERROR) and ONLINE_FETCH and job is None and midnight is None and (    # encryption still stops the screen for a moment
                 page == P_CO2 and old_buf is None or night or radar_ask is not None):
             for job_name, due, fn in (("clock", next_clock, sync_clock), ("weather", next_wx, fetch_weather), ("news", next_news, fetch_news),
-                                      ("radar", next_radar, fetch_radar), ("verse", next_verse if verse_art else ticks_add(now, 1000), fetch_verse), ("ticker", next_tick, fetch_ticker)):
+                                      ("radar", next_radar, fetch_radar), ("verse", next_verse if verse_art else ticks_add(now, 1000), fetch_verse),
+                                      ("aurora", next_aurora if sky and clock_set else ticks_add(now, 1000), fetch_aurora), ("ticker", next_tick, fetch_ticker)):
                 if ticks_diff(now, due) >= 0 and (job_name != "radar" or radar_ask is not None or not is_night(now)):
                     job = fetch_steps(job_name, fn)
                     break
@@ -2358,7 +2565,9 @@ while True:
         log("FEST", th[0] or "none", th[1] or "")
         prev_theme = th
 
-    night = is_night(now) and not (alarm_on and state == RUN)
+    midnight = new_year_s()
+    party = midnight is not None and midnight >= -60 and not alarm_on
+    night = is_night(now) and not (alarm_on and state == RUN) and not party
     led_scale = NIGHT_LED if night else DAY_LED
     want = NIGHT_OLED if night else DAY_OLED
     if want != contrast:
@@ -2393,26 +2602,9 @@ while True:
         page, arg, page_t0 = P_CO2, 0, now
         del queue[:]
     elif ticks_diff(now, page_t0) >= SHOW_MS[page]:
-        if page == P_CO2 and len(graph) >= 8:
-            queue.append((P_GRAPH, 0))
-        if page == P_CO2 and not bad_air:
+        if page == P_CO2:
             cycles += 1
-            if theme_now()[0]:
-                queue.append((P_FEST, 0))
-            if rain_soon(now) if wx else None:
-                queue.append((P_RAIN, 0))
-            if wx:
-                queue.append((P_WX, 0))
-            if radar_ready(now) and ((radar_rain or 0) >= 8 or cycles % NEWS_EVERY_CYCLES == 1):
-                queue.append((P_RADAR, 0))
-            if verse and cycles % VERSE_EVERY_CYCLES == 1:
-                queue.extend((P_VERSE, i) for i in range(len(verse[1])))
-            if cycles % NEWS_EVERY_CYCLES == 0:
-                if news:
-                    queue.extend((P_NEWS, i) for i in range(len(news)))
-                for i, (_, rows) in enumerate(TICKER_PAGES):      # markets right after the news
-                    if any(r[1] in quotes for r in rows):
-                        queue.append((P_TICK, i))
+            queue.extend(pick_page(now, cycles) if not bad_air else [(P_GRAPH, 0)] if len(graph) >= 8 else [])
         if queue:
             page, arg = queue.pop(0)
         else:
@@ -2420,10 +2612,12 @@ while True:
         page_t0 = now
 
     # ----- draw -----
-    if ticks_diff(now, last_frame) >= (100 if old_buf is None else 20):
+    if ticks_diff(now, last_frame) >= (20 if old_buf is not None else 50 if party else 100):
         last_frame = now
         if radar_ask is not None:
             safe(draw_radar, now)
+        elif party:
+            safe(draw_midnight, now, midnight)
         elif state == WARMUP:
             safe(draw_warmup, now, start)
         elif night:
@@ -2444,11 +2638,13 @@ while True:
             safe(draw_ticker, now, arg)
         elif page == P_VERSE:
             safe(draw_verse, now, arg)
+        elif page >= P_MOON:
+            safe(sky.draw, page - P_MOON, ticks_diff(now, page_t0))
         elif state == RUN:
             safe(draw_run, now, co2, temp, hum, pres, age)
         else:
             safe(draw_fallback, now, age)
-        safe(present, now, (state, page, arg if page != P_VERSE else 0))      # the pillars stay for the next part
+        safe(present, now, (state, page, arg if page != P_VERSE else 0) if not party else "party")      # the pillars stay for the next part
         inv = state == RUN and alarm_on and (now // 500) % 2 == 1
         if inv != inverted:
             safe(oled.invert, inv)
