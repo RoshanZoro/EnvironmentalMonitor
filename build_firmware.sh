@@ -12,10 +12,10 @@ cd "$WORK"
 [ -d $ARM ] || curl -fL https://developer.arm.com/-/media/Files/downloads/gnu/14.2.rel1/binrel/$ARM.tar.xz | tar xJ
 export PATH="$WORK/$ARM/bin:$WORK/$CMAKE/bin:/usr/bin:/bin"
 
-cp "$SRC"/co2.py "$SRC"/sky.py "$SRC"/drivers/*.py app/
+cp "$SRC"/co2.py "$SRC"/sky.py "$SRC"/guard.py "$SRC"/drivers/*.py app/
 cat > app/manifest.py <<M
 include("\$(PORT_DIR)/boards/RPI_PICO_W/manifest.py")
-for name in ("co2", "sky", "bme280", "scd4x", "ssd1306"):
+for name in ("co2", "sky", "guard", "bme280", "scd4x", "ssd1306"):
     module(name + ".py", base_path="$WORK/app", opt=0)
 M
 make -C $MPY/mpy-cross -j"$(nproc)" > build.log 2>&1

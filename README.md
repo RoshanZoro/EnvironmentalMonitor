@@ -26,6 +26,7 @@ A MicroPython project that monitors **CO₂, temperature, humidity, and pressure
 - ✅ List of coming sky events until 2036, such as eclipses.
 - ✅ Holiday screens, snow, and a countdown with fireworks and sound at New Year.
 - ✅ Restarts the CO₂ sensor when it stops responding, and keeps the clock and online pages running meanwhile.
+- ✅ Restarts itself when the program hangs or crashes, and saves a note about what it was doing.
 - ✅ Custom PCB and 3D-printable housing.
 
 ---
@@ -148,6 +149,13 @@ The program is part of the firmware because it is too big to load into the Pico'
 3. The CO₂ reading refreshes every **5 seconds** automatically.
 4. The alarm needs three high readings in a row, so breathing on the sensor does not set it off. It stops below 4500 ppm. Press the button to mute it for 10 minutes.
 5. Without an alarm, the button opens the rain radar. Press it again to go back.
+6. If the program hangs, the Pico restarts after about a minute. After a crash it takes 10 seconds. The time and the step it was on are saved in `errors.txt` on the Pico. To read it:
+```
+
+python -m mpremote exec "print(open('errors.txt').read())"
+
+```
+If the file does not exist, nothing went wrong.
 
 ---
 
@@ -183,7 +191,7 @@ CO2_CLEAR = 4500             # alarm ends below this
 3. Restart the sensor if no reading arrives for 8 seconds.
 4. Update the alarm, LED and snooze button.
 5. Keep Wi-Fi connected, and download weather, radar, news, prices, the verse or the aurora forecast when they are due. Downloads run in small steps, so the screen keeps moving.
-6. Pick the page to show and draw it. The sky pages are in `sky.py`.
+6. Pick the page to show and draw it. The sky pages are in `sky.py`, the automatic restart is in `guard.py`.
 
 ---
 

@@ -4,6 +4,7 @@ from machine import Pin, I2C, SoftI2C, PWM
 from time import sleep, sleep_ms, ticks_ms, ticks_diff, ticks_add
 import deflate, errno, gc, io, json, uctypes, math, micropython, random, framebuf, select, socket, network, struct
 import time as _t
+import guard
 try:
     import ntptime
 except ImportError:
@@ -510,6 +511,7 @@ def http_open(url, ua="pico", extra=""):
     gc.collect()
     s = socket.socket()
     try:
+        guard.step("address lookup", job_name)
         addr = socket.getaddrinfo(host, 443)[0][-1]
         yield
         s.setblocking(False)
@@ -524,6 +526,7 @@ def http_open(url, ua="pico", extra=""):
         while not p.poll(0):
             net_wait(t0)
             yield
+        guard.step("encryption", job_name)
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         ctx.verify_mode = ssl.CERT_NONE
         s = ctx.wrap_socket(s, server_hostname=host, do_handshake_on_connect=False)
@@ -1230,6 +1233,8 @@ def sync_clock():
     err = None
     for host in ("pool.ntp.org", "time.cloudflare.com", "time.google.com"):
         try:
+            guard.alive()
+            guard.step("clock", "clock")
             ntptime.host = host
             ntptime.timeout = 2
             ntptime.settime()                  # sets the RTC to UTC
@@ -2450,6 +2455,7 @@ t_scd_err = ticks_add(ticks_ms(), -10000)
 btn_was = False
 radar_ask = None         # ticks of the button press that asked for the radar
 job = None               # download in progress
+job_name = ""
 night = False
 midnight = None          # seconds around New Year, see new_year_s
 last_btn_poll = ticks_ms()
@@ -2458,6 +2464,8 @@ last_btn_poll = ticks_ms()
 loop_t = ticks_ms()
 while True:
     now = ticks_ms()
+    guard.alive()
+    guard.step("sensor")
     if ticks_diff(now, loop_t) > 500:
         log("LOOP", "screen stood still for {} ms".format(ticks_diff(now, loop_t)))
     loop_t = now
@@ -2528,6 +2536,7 @@ while True:
         last_restart = ticks_ms()
 
     # ----- button -----
+    guard.step("button")
     if ticks_diff(now, last_btn_poll) >= BTN_POLL_MS:
         last_btn_poll = now
         pressed = not snooze_btn.value() or bootsel_pressed()
@@ -2545,10 +2554,12 @@ while True:
         btn_was = pressed
 
     if sampled and job is None and radar_unzip is None:
+        guard.step("memory")
         radar_reserve()
 
     # ----- download, a few steps at a time -----
     if job is not None:
+        guard.step("download", job_name)
         try:
             while ticks_diff(ticks_ms(), now) < 40:
                 next(job)
@@ -2570,6 +2581,7 @@ while True:
                 tgap = TICKER_FAST_MS if len(quotes) < len(TICKER_FLAT) else TICKER_EVERY_MS
                 next_tick = ticks_add(t, tgap if ok else 180000)
 
+    guard.step("Wi-Fi")
     # ----- Wi-Fi + online data (fetches right after a CO2 sample) -----
     if USE_WIFI:
         up = wlan.isconnected()
@@ -2688,6 +2700,7 @@ while True:
         page_t0 = now
 
     # ----- draw -----
+    guard.step("drawing")
     if ticks_diff(now, last_frame) >= (20 if old_buf is not None else 50 if party else 100):
         last_frame = now
         if radar_ask is not None:
@@ -2726,4 +2739,5 @@ while True:
             safe(oled.invert, inv)
             inverted = inv
 
+    guard.step("pause")
     sleep_ms(10)
