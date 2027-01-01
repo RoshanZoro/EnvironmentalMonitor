@@ -1,10 +1,10 @@
 """Restarts the Pico when the program hangs or crashes, and notes in errors.txt what it was doing."""
 import machine, os, sys, time
 
-LIMIT_MS = 60000             # a name lookup without internet can take half a minute
+LIMIT_MS = 30000             # looking for Wi-Fi networks can take a few seconds
 FILE = "errors.txt"
 STEPS = ("starting", "sensor", "button", "memory", "download", "address lookup", "encryption", "clock", "Wi-Fi", "drawing", "pause")
-JOBS = ("", "clock", "weather", "news", "radar", "verse", "aurora", "ticker")
+JOBS = ("", "clock", "weather", "news", "radar", "verse", "aurora", "ticker", "nlalert")
 REG = 0x40058000             # watchdog; its scratch registers survive a restart
 STEP, TIME, COUNT, MARK = REG + 0x0C, REG + 0x10, REG + 0x14, REG + 0x18
 RUNNING = 0x50494330
@@ -39,7 +39,7 @@ def note(text, error=None):
     machine.mem32[COUNT] = n
     s = machine.mem32[STEP]
     t = time.gmtime(machine.mem32[TIME])
-    job = JOBS[s >> 8 & 7]
+    job = JOBS[min(s >> 8 & 15, len(JOBS) - 1)]
     line = "{}-{:02d}-{:02d} {:02d}:{:02d}:{:02d} UTC  {} during: {}{}".format(
         *t[:6], text, STEPS[min(s & 255, len(STEPS) - 1)], " (" + job + ")" if job else "")
     print("[GUARD]", line)

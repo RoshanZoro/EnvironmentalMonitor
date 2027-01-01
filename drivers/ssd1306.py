@@ -36,8 +36,23 @@ class SSD1306(framebuf.FrameBuffer):
         self.init_display()
 
     def init_display(self):
+        self.write_cmd(SET_DISP | 0x00)  # off
         for cmd in (
-            SET_DISP | 0x00,  # off
+            SET_PRECHARGE,
+            0x22 if self.external_vcc else 0xF1,
+            SET_VCOM_DESEL,
+            0x30,  # 0.83*Vcc
+            SET_CONTRAST,
+            0xFF,  # maximum
+            SET_NORM_INV,  # not inverted
+        ):
+            self.write_cmd(cmd)
+        self.setup()
+        self.fill(0)
+        self.show()
+
+    def setup(self):
+        for cmd in (
             # address setting
             SET_MEM_ADDR,
             0x00,  # horizontal
@@ -54,23 +69,14 @@ class SSD1306(framebuf.FrameBuffer):
             # timing and driving scheme
             SET_DISP_CLK_DIV,
             0x80,
-            SET_PRECHARGE,
-            0x22 if self.external_vcc else 0xF1,
-            SET_VCOM_DESEL,
-            0x30,  # 0.83*Vcc
             # display
-            SET_CONTRAST,
-            0xFF,  # maximum
             SET_ENTIRE_ON,  # output follows RAM contents
-            SET_NORM_INV,  # not inverted
             # charge pump
             SET_CHARGE_PUMP,
             0x10 if self.external_vcc else 0x14,
             SET_DISP | 0x01,
         ):  # on
             self.write_cmd(cmd)
-        self.fill(0)
-        self.show()
 
     def poweroff(self):
         self.write_cmd(SET_DISP | 0x00)

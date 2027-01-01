@@ -1,14 +1,10 @@
 from array import array
 from binascii import a2b_base64
-from machine import Pin, I2C, SoftI2C, PWM
-from time import sleep, sleep_ms, ticks_ms, ticks_diff, ticks_add
+from machine import Pin, I2C, SoftI2C, PWM, RTC, Timer
+from time import sleep, sleep_ms, sleep_us, ticks_ms, ticks_diff, ticks_add
 import deflate, errno, gc, io, json, uctypes, math, micropython, random, framebuf, select, socket, network, struct
 import time as _t
-import guard
-try:
-    import ntptime
-except ImportError:
-    ntptime = None
+import guard, nlalert
 try:
     import ssl
 except ImportError:
@@ -32,6 +28,7 @@ NEWS_URL = "https://feeds.nos.nl/nosnieuwsalgemeen"            # Dutch
 CO2_OK, CO2_HIGH, CO2_BAD = 800, 1200, 2000     # screen and LED only, never any sound
 CO2_UNSAFE = 5000            # 8-hour workplace limit; the only level that sounds the alarm
 CO2_CLEAR = 4500             # alarm ends below this
+CO2_MIN, CO2_MAX = 300, 40000   # outside this the sensor is wrong: outdoor air is above 400
 UNSAFE_SAMPLES = 3           # samples in a row (~15 s), so breathing on the sensor can't trigger it
 STALL_MS, ERROR_MS = 8000, 20000   # no sample for 8 s -> restart sensor; 20 s -> show OFFLINE
 W_SCD = 0.5                  # weight of SCD4x in temp/RH average (0 = BME280 only)
@@ -72,6 +69,7 @@ SLIDE_MS = 350                   # page slide animation, 0 = off
 NIGHT_START, NIGHT_END = 22, 7   # night mode from 22:00 to 07:00 (local time)
 NIGHT_LED = 0.03                 # LED brightness at night (0-1)
 NIGHT_OLED, DAY_OLED = 0, 255    # OLED contrast (0-255)
+EVENING_OLED = 64                # at the start of the night, then down to NIGHT_OLED in an hour
 DAY_LED = 1.0                    # LED brightness during the day (0-1)
 ERR_LED = 1500                   # LED level while CO2 is offline (0-65535, very dim)
 
@@ -84,6 +82,12 @@ BOOT_VOL = 2000                  # boot melody duty (quiet: far from 32768)
 ACK_VOL = 12000                  # short click when the button snoozes the alarm
 ALARM_VOL = 32768                # 50%, the loudest a PWM piezo gets
 ALARM_EVERY_MS = 8000            # how often the alarm repeats
+ALARM_BLIND_MS = 10 * 60 * 1000  # the alarm goes on this long if the sensor fails while it sounds
+NL_ALERT = 50.7 < LAT < 53.7 and 3.2 < LON < 7.3     # siren for an NL-Alert at this location
+NL_DAY_MS, NL_NIGHT_MS = 5 * 60 * 1000, 60 * 1000
+NL_OFF_MS = 15 * 60 * 1000       # no working check for this long: say so on the screen
+SIREN_VOL = 32768
+SIREN_MS = 10 * 60 * 1000        # then only the text stays
 SNOOZE_MS = 10 * 60 * 1000       # front button or BOOTSEL mutes the alarm for this long (no alarm: shows the radar)
 BTN_POLL_MS = 150                # how often the BOOTSEL button is checked
 
@@ -111,6 +115,8 @@ CHANCE = {P_WX: 12, P_RAIN: 25, P_GRAPH: 10, P_RADAR: 8, P_VERSE: 7, P_FEST: 20,
           P_MOON: 8, P_PLANET: 14, P_STARS: 8, P_EVENTS: 7, P_METEORS: 14, P_AURORA: 25}
 FEST_EVERY_MS = 60 * 60 * 1000       # holiday screen at most this often
 RADAR_RAIN_CHANCE = 25       # radar while there is rain around
+OLD_MS = 3 * 60 * 60 * 1000  # weather and prices older than this are not shown
+JOB_MAX_MS = 90000           # a download that takes longer is stopped
 
 WX_URL = ("https://api.open-meteo.com/v1/forecast?latitude={}&longitude={}"
           "&current=temperature_2m,weather_code,is_day"
@@ -122,7 +128,18 @@ i2c = I2C(0, scl=Pin(1), sda=Pin(0), freq=100000)
 i2c_oled = SoftI2C(scl=Pin(9), sda=Pin(8))
 scd = SCD4X(i2c)
 bme = None
-oled = SSD1306_I2C(128, 64, i2c_oled)
+
+
+class Screen(SSD1306_I2C):
+    """Without a screen everything else, the alarm above all, still has to work."""
+    def init_display(self):
+        try:
+            super().init_display()
+        except OSError:
+            pass
+
+
+oled = Screen(128, 64, i2c_oled)
 
 led = PWM(Pin(19))
 led.freq(1000)
@@ -142,7 +159,7 @@ stats = {"samples": 0, "stalls": 0, "idle": 0, "restarts": 0, "scd_err": 0, "crc
          "bme_err": 0, "oled_err": 0, "weather_ok": 0, "weather_fail": 0,
          "news_ok": 0, "news_fail": 0, "clock_ok": 0, "clock_fail": 0, "ticker_ok": 0, "ticker_fail": 0,
          "radar_ok": 0, "radar_fail": 0, "verse_ok": 0, "verse_fail": 0,
-         "aurora_ok": 0, "aurora_fail": 0}
+         "aurora_ok": 0, "aurora_fail": 0, "nlalert_ok": 0, "nlalert_fail": 0}
 t_fetch = t_bme = None                 # ticks of last fetch end / BME read
 wifi_was = None
 http_bytes = 0
@@ -153,7 +170,6 @@ t_oled_log = 0
 DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 clock_set = False
-t_sync = None
 
 
 def last_sunday(y, m):
@@ -161,21 +177,34 @@ def last_sunday(y, m):
     return 31 - (wd + 1) % 7
 
 
+_tz = (0, 0, 0)               # from, until, offset
+
+
 def tz_offset(utc):
+    global _tz
     if not EU_DST:
         return STD_OFFSET
-    y = _t.localtime(utc)[0]
-    start = _t.mktime((y, 3, last_sunday(y, 3), 1, 0, 0, 0, 0))      # 01:00 UTC
-    end = _t.mktime((y, 10, last_sunday(y, 10), 1, 0, 0, 0, 0))
-    return STD_OFFSET + 3600 if start <= utc < end else STD_OFFSET
+    if not _tz[0] <= utc < _tz[1]:
+        y = _t.localtime(utc)[0]
+        start = _t.mktime((y, 3, last_sunday(y, 3), 1, 0, 0, 0, 0))      # 01:00 UTC
+        end = _t.mktime((y, 10, last_sunday(y, 10), 1, 0, 0, 0, 0))
+        hour = utc // 3600 * 3600
+        _tz = hour, hour + 3600, STD_OFFSET + 3600 if start <= utc < end else STD_OFFSET
+    return _tz[2]
+
+
+_lt = (0, None)
 
 
 def local_tuple():
     """(y, mo, d, h, mi, s, weekday, yday) in local time, or None until synced."""
+    global _lt
     if not clock_set:
         return None
-    u = _t.time()
-    return _t.localtime(u + tz_offset(u))
+    u = int(_t.time())
+    if u != _lt[0]:
+        _lt = u, _t.localtime(u + tz_offset(u))
+    return _lt[1]
 
 
 def log(tag, *a):
@@ -325,32 +354,121 @@ def alarm_sound():
     play(((3200, 100), (0, 40)) * 6, ALARM_VOL)
 
 
+alerts = []              # NL-Alerts on the screen: (id, lines, end)
+alert_t = nl_ok_t = ticks_ms()
+siren = None
+siren_f, siren_d = 2200, 40
+SEEN_FILE = "nlalert.txt"
+try:
+    with open(SEEN_FILE) as f:
+        alerts_seen = f.read().split("\n")
+except OSError:
+    alerts_seen = []
+
+
+def siren_tick(_):
+    global siren_f, siren_d
+    siren_f += siren_d
+    if not 2200 < siren_f < 3600:
+        siren_d = -siren_d
+    buzzer.freq(siren_f)
+
+
+def siren_start():
+    """On its own timer, so a download can't interrupt it."""
+    global siren, siren_f, siren_d
+    boom_stop()
+    if siren is None:
+        siren_f, siren_d = 2200, 40
+        if BUZZER_ENABLED:
+            buzzer.duty_u16(SIREN_VOL)
+        siren = Timer(period=20, callback=siren_tick, hard=True)
+
+
+def siren_stop():
+    """Only now the alerts count as seen: after a restart halfway the siren has to come back."""
+    global siren
+    siren.deinit()
+    siren = None
+    buzzer.duty_u16(0)
+    buzzer.freq(2000)
+    alerts_seen.extend(a[0] for a in alerts if a[0] not in alerts_seen)
+    del alerts_seen[:-10]
+    try:
+        with open(SEEN_FILE, "w") as f:
+            f.write("\n".join(alerts_seen))
+    except OSError as e:
+        log("ALERT", "could not save:", e)
+
+
+def alert_add(a, place):
+    global alert_t
+    key = a.get("id") or a["start_at"]
+    if key in alerts_seen or key in [x[0] for x in alerts]:
+        return 0
+    text = nlalert.plain(a.get("message", "")) or "No text. Check the news."
+    log("ALERT", text)
+    alerts.insert(place, (key, wrap(text, 16, 99), a["stop"]))
+    del alerts[3:]
+    alert_t = ticks_ms()
+    siren_start()
+    return 1
+
+
+def alert_tick(now):
+    if siren and ticks_diff(now, alert_t) > SIREN_MS:
+        siren_stop()
+    if alerts and not siren and alerts[0][2] < _t.time():
+        alerts.pop(0)
+
+
+def alert_button():
+    global alert_t
+    if siren:
+        siren_stop()
+        ack_beep()
+    else:
+        alerts.pop(0)
+    alert_t = ticks_ms()
+
+
+def nl_off(now):
+    return NL_ALERT and USE_WIFI and ticks_diff(now, nl_ok_t) > NL_OFF_MS
+
+
 unsafe_n = 0
 alarm_on = False
 alarm_t = 0
 snooze_t = None
 
 
-def alarm_update(ppm, now):
+def alarm_update(ppm):
     """Call once per CO2 sample."""
     global unsafe_n, alarm_on, alarm_t, snooze_t
     unsafe_n = unsafe_n + 1 if ppm >= CO2_UNSAFE else 0
-    started = False
-    if not alarm_on:
-        if unsafe_n < UNSAFE_SAMPLES:
-            return
-        alarm_on = started = True
+    if not alarm_on and unsafe_n >= UNSAFE_SAMPLES:
+        alarm_on, snooze_t = True, None
+        alarm_t = ticks_add(ticks_ms(), -ALARM_EVERY_MS)
         log("BUZZER", "ALARM: CO2 {} ppm".format(ppm))
-    elif ppm < CO2_CLEAR:
+    elif alarm_on and ppm < CO2_CLEAR:
         alarm_on = False
-        snooze_t = None
         log("BUZZER", "alarm over, CO2 {} ppm".format(ppm))
+
+
+def alarm_tick(now, age):
+    """Keeps the alarm going, also when the sensor stops answering."""
+    global alarm_on, alarm_t, snooze_t
+    if not alarm_on:
+        return
+    if age > ALARM_BLIND_MS:
+        alarm_on = False
+        log("BUZZER", "alarm stopped, no readings for {} min".format(age // 60000))
         return
     if snooze_t is not None:
         if ticks_diff(now, snooze_t) < SNOOZE_MS:
             return
         snooze_t = None
-    if started or ticks_diff(now, alarm_t) >= ALARM_EVERY_MS:
+    if siren is None and ticks_diff(now, alarm_t) >= ALARM_EVERY_MS:
         alarm_t = now
         alarm_sound()
 
@@ -384,22 +502,41 @@ def read_bme():
     return t, p, h
 
 
+def bus_clear():
+    """A sensor that lost power halfway an answer can keep the data line low: clock the rest of that answer out."""
+    global i2c
+    scl, sda = Pin(1, Pin.OPEN_DRAIN, value=1), Pin(0, Pin.OPEN_DRAIN, value=1)
+    for _ in range(9):
+        scl(0)
+        sleep_us(5)
+        scl(1)
+        sleep_us(5)
+    sda(0)
+    sleep_us(5)
+    sda(1)
+    i2c = scd.i2c = I2C(0, scl=Pin(1), sda=Pin(0), freq=100000)
+
+
 def restart(idle=False):
+    global scd_skip
     stats["restarts"] += 1
+    scd_skip = 1                             # the first reading after a start is not reliable
     log("SCD4x", "restart #{}{}".format(stats["restarts"], " (was idle, start only)" if idle else ""))
     if not idle:
         try:
             scd.stop_periodic_measurement()
         except OSError as e:
             log("SCD4x", "stop failed:", e)
-        sleep(1)
+        sleep_ms(500)
     try:
         scd.start_periodic_measurement()
     except OSError as e:
         log("SCD4x", "start FAILED:", e)
 
 
+scd_skip = 0
 contrast = None
+oled_bad = False
 
 
 def oled_brightness(level, dim):
@@ -408,17 +545,16 @@ def oled_brightness(level, dim):
         oled.write_cmd(c)
 
 
-def oled_reinit():
-    global oled, contrast
-    contrast = None              # re-apply after the display comes back
-    try:
-        oled = SSD1306_I2C(128, 64, i2c_oled)
-    except OSError:
-        pass
+def oled_refresh():
+    """A screen that lost its power for a moment answers again, but stays dark until it is set up."""
+    global contrast
+    oled.setup()
+    oled.invert(inverted)
+    contrast = None
 
 
 def safe(fn, *a):
-    global t_oled_log
+    global t_oled_log, oled_bad
     try:
         fn(*a)
     except Exception as e:
@@ -427,7 +563,7 @@ def safe(fn, *a):
             t_oled_log = ticks_ms()
             log("OLED", "error {}: {}".format(type(e).__name__, e))
         if isinstance(e, OSError):
-            oled_reinit()
+            oled_bad = True
 
 
 # ================= ONLINE DATA =================
@@ -489,6 +625,33 @@ def wifi_connect():
     wifi_try = ticks_ms()
 
 
+net_fails = 0             # downloads in a row that got no connection
+
+
+def wifi_start():
+    wlan.active(True)
+    if WIFI_TXPOWER:
+        try:
+            wlan.config(txpower=WIFI_TXPOWER)
+            log("WIFI", "TX power limited to", WIFI_TXPOWER, "dBm")
+        except Exception as e:
+            log("WIFI", "could not set TX power:", e)
+
+
+def wifi_repair():
+    """Connected, but nothing gets through: connect again, every third time with the radio switched off and on."""
+    log("WIFI", net_fails, "downloads failed, connecting again")
+    try:
+        wlan.disconnect()
+        if net_fails % 18 == 0:
+            wlan.deinit()
+            sleep_ms(500)
+            wifi_start()
+    except OSError as e:
+        log("WIFI", "repair:", e)
+    wifi_connect()
+
+
 wx = None        # weather dict, filled by fetch_weather()
 news = []        # list of headline strings
 
@@ -503,16 +666,89 @@ def net_wait(t0):
         raise OSError("timeout")
 
 
+dns_known = {}            # host -> (address, ticks)
+
+
+def udp_ask(ip, port, msg, check):
+    """Send a question and wait for an answer that check() accepts, None if there is none."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.setblocking(False)
+        p = select.poll()
+        p.register(s, select.POLLIN)
+        s.sendto(msg, net_address(ip, port))
+        t0 = ticks_ms()
+        while ticks_diff(ticks_ms(), t0) < 2000:
+            if p.poll(0):
+                d = check(s.recv(512))
+                if d:
+                    return d
+            yield
+    finally:
+        s.close()
+
+
+def net_address(ip, port):
+    return socket.getaddrinfo(ip, port)[0][-1]         # a number, so this does not wait for the network
+
+
+def dns_answer(d, key):
+    """First IPv4 address in a DNS answer."""
+    if len(d) < 12 or d[:2] != key or not d[2] & 128 or d[3] & 15:
+        return None
+
+    def skip(i):
+        while d[i]:
+            if d[i] >= 192:
+                return i + 2
+            i += d[i] + 1
+        return i + 1
+    try:
+        i = 12
+        for _ in range(d[4] << 8 | d[5]):
+            i = skip(i) + 4
+        for _ in range(d[6] << 8 | d[7]):
+            i = skip(i)
+            kind, n = d[i + 1], d[i + 8] << 8 | d[i + 9]
+            i += 10
+            if kind == 1 and n == 4:
+                return "{}.{}.{}.{}".format(*d[i:i + 4])
+            i += n
+    except IndexError:
+        pass
+
+
+def lookup(host):
+    """Address of a server. The built-in lookup stops the whole program while it waits, without a limit."""
+    old = dns_known.get(host)
+    if old and 0 <= ticks_diff(ticks_ms(), old[1]) < 3600000:
+        return old[0]
+    net = wlan.ifconfig()
+    servers = [x for x in (net[3], net[2]) if x != "0.0.0.0"]
+    for i in range(4):
+        key = bytes((random.getrandbits(8), random.getrandbits(8)))
+        q = key + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00"
+        for part in host.split("."):
+            q += bytes((len(part),)) + part.encode()
+        ip = yield from udp_ask(servers[i // 2 % len(servers)], 53, q + b"\x00\x00\x01\x00\x01", lambda d: dns_answer(d, key))
+        if ip:
+            dns_known[host] = ip, ticks_ms()
+            return ip
+    if old:
+        return old[0]
+    raise OSError("no address for " + host)
+
+
 def http_open(url, ua="pico", extra=""):
     """Send an HTTPS GET and return the stream. Uses HTTP/1.0 so servers don't send chunked data."""
     global radar_unzip
     _, _, host, path = url.split("/", 3)
     radar_unzip = None                       # the encryption can use that memory
     gc.collect()
+    guard.step("address lookup", job_name)
     s = socket.socket()
     try:
-        guard.step("address lookup", job_name)
-        addr = socket.getaddrinfo(host, 443)[0][-1]
+        addr = net_address((yield from lookup(host)), 443)
         yield
         s.setblocking(False)
         try:
@@ -541,9 +777,10 @@ def http_open(url, ua="pico", extra=""):
             req = req[n or 0:]
             net_wait(t0)
             yield
-    except Exception:
+    except BaseException:                    # also when the download is stopped halfway
         gc.threshold(8192)
         s.close()
+        dns_known.pop(host, None)
         raise
     return s
 
@@ -669,8 +906,8 @@ def fetch_weather():
 
     uv = d["daily"]["uv_index_max"][0] or 0
     wx = {
-        "temp": cur["temperature_2m"],
-        "code": cur["weather_code"],
+        "temp": float(cur["temperature_2m"]),
+        "code": int(cur["weather_code"]),
         "night": not cur.get("is_day", 1),
         "uv": int(round(uv)),
         "pmax": max(probs[h:] or [0]),
@@ -761,7 +998,8 @@ def fetch_verse():
     text = "".join(c if " " <= c <= "~" else " " for c in text)
     if not text.strip():
         raise ValueError("no verse")
-    verse = (d["reference"], verse_layout(text))
+    ref = "".join(c if " " <= c <= "~" else "-" for c in d["reference"])
+    verse = (ref, verse_layout(text))
     return "{}, {} pages".format(verse[0], len(verse[1]))
 
 
@@ -802,6 +1040,50 @@ def fetch_aurora():
     return "{} periods, now Kp {}, highest {}".format(len(kp), kp[0] / 10, max(kp) / 10)
 
 
+def fetch_alerts():
+    global http_bytes, nl_ok_t
+    feed, head, http_bytes = nlalert.Feed(LAT, LON), b"", 0
+    now, count, new, bad, end = int(_t.time()), 0, 0, None, False
+    s = yield from http_open(nlalert.URL)
+    try:
+        while not end:
+            d = yield from net_read(s, 512)
+            if not d:
+                break
+            if head is not None:
+                head += d
+                i = head.find(b"\r\n\r\n")
+                if i < 0:
+                    if len(head) > 3000:
+                        raise ValueError("bad response")
+                    continue
+                if head[9:12] != b"200":
+                    raise HTTPError(head[9:12].decode())
+                d, head = head[i + 4:], None
+            http_bytes += len(d)
+            for i in range(0, len(d), 64):
+                for a in feed.feed(d[i:i + 64]):
+                    count += 1
+                    try:
+                        kind = nlalert.judge(a, now)
+                    except (ValueError, KeyError, IndexError) as e:
+                        bad = e
+                        continue
+                    if kind == "alert":
+                        new += alert_add(a, new)
+                    end = end or kind == "end"
+                yield
+    finally:
+        s.close()
+        s = None
+        gc.collect()
+    if bad or not (end or feed.ended):
+        raise ValueError(bad or "list cut off")
+    nl_ok_t = ticks_ms()
+    return "{} checked, {} new".format(count, new)
+
+
+quotes_t = 0
 quotes = {}                                # Yahoo symbol -> (price, % change vs previous close)
 TICKER_FLAT = [(n, y, f) for _, rows in TICKER_PAGES for n, y, f in rows]
 tick_i = 0
@@ -859,7 +1141,7 @@ def fetch_yahoo(sym):
 
 def fetch_ticker():
     """Refresh ONE symbol per call (round robin) so each request stays small."""
-    global tick_i, fh_off
+    global tick_i, fh_off, quotes_t
     name, ysym, fsym = TICKER_FLAT[tick_i % len(TICKER_FLAT)]
     tick_i += 1
     src = "YH"
@@ -883,6 +1165,7 @@ def fetch_ticker():
     if src == "YH":
         p, pct = yield from fetch_yahoo(ysym)
     quotes[ysym] = (p, pct)
+    quotes_t = ticks_ms()
     return "{} {} {}% [{}]".format(name, fmt_price(p), fmt_pct(pct), src)
 
 
@@ -1208,7 +1491,9 @@ def fetch_radar():
         radar_t = ticks_ms()
         radar_due = ticks_add(radar_t, RADAR_EVERY_MS)
         return "{} new pictures".format(radar_missing())
-    f = [f for f in radar if f[2] is None][-1]
+    f = ([None] + [f for f in radar if f[2] is None])[-1]
+    if f is None:
+        return "nothing new"
     yield from fetch_png("{}{}/256/7/{}/{}/2/0_0.png".format(radar_host, f[1], LAT, LON), 90000)
     f[2] = yield from radar_picture()
     if len(radar) - radar_missing() > 1:
@@ -1226,30 +1511,33 @@ def radar_ready(now):
     return radar_t is not None and ticks_diff(now, radar_t) < 40 * 60 * 1000 and any(f[2] for f in radar)
 
 
+def ntp_answer(d):
+    if len(d) >= 48 and d[0] & 7 == 4 and 0 < d[1] < 16:
+        t = int.from_bytes(d[40:44], "big")
+        t += (1 << 32 if t < 3913056000 else 0) - 2208988800            # seconds since 1900, starts again in 2036
+        return t + (d[44] >> 7) if t > 1798675200 else None             # nothing from before this was written
+
+
 def sync_clock():
-    global clock_set, t_sync
-    if ntptime is None:
-        raise ValueError("ntptime module missing")
-    err = None
+    global clock_set
     for host in ("pool.ntp.org", "time.cloudflare.com", "time.google.com"):
         try:
-            guard.alive()
-            guard.step("clock", "clock")
-            ntptime.host = host
-            ntptime.timeout = 2
-            ntptime.settime()                  # sets the RTC to UTC
-            clock_set, t_sync = True, ticks_ms()
+            t = yield from udp_ask((yield from lookup(host)), 123, b"\x1b" + bytes(47), ntp_answer)
+        except OSError:
+            t = None
+        if t:
+            tm = _t.gmtime(t)
+            RTC().datetime((tm[0], tm[1], tm[2], tm[6] + 1, tm[3], tm[4], tm[5], 0))
+            clock_set = True
             lt = local_tuple()
-            return "{} -> local {:02d}:{:02d}:{:02d} (offset {} h)".format(
-                host, lt[3], lt[4], lt[5], tz_offset(_t.time()) // 3600)
-        except Exception as e:
-            err = e
-    raise err
+            return "{} -> local {:02d}:{:02d}:{:02d} (offset {} h)".format(host, lt[3], lt[4], lt[5], tz_offset(t) // 3600)
+        dns_known.pop(host, None)
+    raise OSError("no time server answered")
 
 
 def fetch_steps(name, fn):
     """Run a fetch, log start/result/duration, return True on success."""
-    global t_fetch
+    global t_fetch, net_fails
     gc.collect()
     t0 = ticks_ms()
     log("FETCH", name, "start | heap", gc.mem_free(), "| rssi", rssi())
@@ -1258,12 +1546,14 @@ def fetch_steps(name, fn):
         if not isinstance(msg, str):
             msg = yield from msg
         ok = True
+        net_fails = 0
         stats[name + "_ok"] += 1
         log("FETCH", name, "OK in {} ms{} | {}".format(
             ticks_diff(ticks_ms(), t0),
             "" if name == "clock" else ", {} bytes".format(http_bytes), msg))
     except Exception as e:
         ok = False
+        net_fails = net_fails + 1 if isinstance(e, OSError) else 0
         stats[name + "_fail"] += 1
         log("FETCH", name, "FAILED after {} ms: {}: {}".format(
             ticks_diff(ticks_ms(), t0), type(e).__name__, e))
@@ -1280,8 +1570,12 @@ def local_min(now):
     return wx["min0"] + ticks_diff(now, wx["t0"]) // 60000
 
 
+def wx_ok(now):
+    return wx and 0 <= ticks_diff(now, wx["t0"]) < OLD_MS
+
+
 def rain_soon(now):
-    if not wx or not wx["rain"]:
+    if not wx_ok(now) or not wx["rain"]:
         return None
     lt = local_tuple()
     if lt and "{:04d}-{:02d}-{:02d}".format(lt[0], lt[1], lt[2]) != wx["date"]:
@@ -1297,6 +1591,11 @@ def is_night(now):
     if NIGHT_START > NIGHT_END:
         return h >= NIGHT_START or h < NIGHT_END
     return NIGHT_START <= h < NIGHT_END
+
+
+def night_oled(now):
+    left = max(0, 60 - (local_min(now) - 60 * NIGHT_START) % 1440)
+    return NIGHT_OLED + (EVENING_OLED - NIGHT_OLED) * left * left // 3600
 
 
 def classify(code):
@@ -1346,7 +1645,9 @@ def blink(now, period):
 
 
 def led_update(now, state, co2, age):
-    if state == WARMUP:
+    if siren:
+        blink(now, 200)
+    elif state == WARMUP:
         breathe(now, 2000)
     elif state == ERROR:                       # one very dim short blink every 3 s
         set_led(ERR_LED if now % 3000 < 150 else 0)
@@ -1603,7 +1904,7 @@ def draw_run(now, co2, temp, hum, pres, age):
     lt = local_tuple()
     if lt:
         oled.text("{:02d}{}{:02d}".format(lt[3], ":" if lt[5] % 2 == 0 else " ", lt[4]), 0, 0)
-        oled.text("{} {}".format(DAYS[lt[6]], lt[2]), 48, 0)
+        oled.text("NL off" if nl_off(now) and lt[5] % 6 < 2 else "{} {}".format(DAYS[lt[6]], lt[2]), 48, 0)
     else:
         oled.text("--:--", 0, 0)
     if age < 450:
@@ -1714,9 +2015,21 @@ def draw_night(state):
     oled.fill(0)
     ctext(tstr(), 20)
     ctext("{} ppm".format(co2) if state == RUN else "CO2 offline", 36)
-    s = sky.hint() if sky and clock_set else None
+    s = "NL-Alert offline" if nl_off(ticks_ms()) else sky.hint() if sky and clock_set else None
     if s:
         ctext(s, 54)
+
+
+def alert_part(now):
+    return ticks_diff(now, alert_t) // 4500 % ((len(alerts[0][1]) + 4) // 5)
+
+
+def draw_alert(now):
+    lines, i = alerts[0][1], alert_part(now)
+    oled.fill(0)
+    title_bar("NL-ALERT", "{}/{}".format(i + 1, (len(lines) + 4) // 5))
+    for k, ln in enumerate(lines[5 * i:5 * i + 5]):
+        oled.text(ln, 0, 14 + 10 * k)
 
 
 def draw_weather(now):
@@ -1939,6 +2252,14 @@ def sky_open(p):
         return False
 
 
+def sky_look():
+    try:
+        return sky.look()
+    except Exception as e:
+        log("SKY", "check failed:", type(e).__name__, e)
+        return ()
+
+
 # ================= PAGE CHOICE =================
 fest_t = None
 page_seen = {}                             # page -> turn in which it was last shown
@@ -1952,7 +2273,7 @@ def pick_page(now, turn):
         can.append(P_GRAPH)
     if theme_now()[0] and (fest_t is None or ticks_diff(now, fest_t) > FEST_EVERY_MS):
         can.append(P_FEST)
-    if wx:
+    if wx_ok(now):
         can.append(P_WX)
         if rain_soon(now):
             can.append(P_RAIN)
@@ -1966,19 +2287,18 @@ def pick_page(now, turn):
         can.append(P_TICK)
     if sky and clock_set and not (job is not None and job_name == "radar"):      # they share radar_buf
         can.extend((P_MOON, P_STARS, P_EVENTS))
-        try:
-            can.extend(p for p, ok in zip((P_PLANET, P_METEORS, P_AURORA), sky.look()) if ok)
-        except Exception as e:
-            log("SKY", "check failed:", type(e).__name__, e)
+        can.extend(p for p, ok in zip((P_PLANET, P_METEORS, P_AURORA), sky_look()) if ok)
     best, p = 0, None
     for q in can:
         c = RADAR_RAIN_CHANCE if q == P_RADAR and (radar_rain or 0) >= 8 else CHANCE[q]
         c *= min(30, turn - page_seen.get(q, turn - 12)) * random.randrange(40, 160)
         if c > best and turn - page_seen.get(q, -9) > 1:
             best, p = c, q
-    if p is None or p >= P_MOON and not sky_open(p):
+    if p is None:
         return []
     page_seen[p] = turn
+    if p >= P_MOON and not sky_open(p):
+        return []
     if p == P_FEST:
         fest_t = now
     if p == P_VERSE:
@@ -2411,13 +2731,7 @@ if USE_WIFI and not NETS:
     USE_WIFI = False
 if USE_WIFI:
     try:
-        wlan.active(True)
-        if WIFI_TXPOWER:
-            try:
-                wlan.config(txpower=WIFI_TXPOWER)
-                log("WIFI", "TX power limited to", WIFI_TXPOWER, "dBm")
-            except Exception as e:
-                log("WIFI", "could not set TX power:", e)
+        wifi_start()
         wifi_connect()                    # returns right away, connection finishes in the background
     except OSError as e:
         log("WIFI", "connect error:", e)
@@ -2428,6 +2742,7 @@ if USE_WIFI:
     safe(draw_boot, "Wi-Fi...")
     t_w = ticks_ms()
     while not wlan.isconnected() and ticks_diff(ticks_ms(), t_w) < 10000:
+        guard.alive()
         sleep_ms(100)
     log("BOOT", "Wi-Fi", "up" if wlan.isconnected() else "NOT up", "after", ticks_diff(ticks_ms(), t_w), "ms")
     sleep(1)
@@ -2439,10 +2754,50 @@ try:
 except (OSError, ValueError) as e:
     log("BME280", "initial read failed:", e)
 inverted = False
+oled_t = ticks_ms()
 last_poll = last_frame = 0
 start = last_sample = last_restart = ticks_ms()
-next_wx = next_news = next_verse = next_aurora = next_clock = next_radar = last_bme = ticks_ms()
-next_tick = ticks_add(ticks_ms(), 30000)
+last_bme = ticks_ms()
+# name -> (function, ms until the next time, ms after a failure: doubles every time, up to half an hour)
+JOBS = (("clock", sync_clock, NTP_EVERY_MS, 60000), ("nlalert", fetch_alerts, NL_DAY_MS, 60000), ("weather", fetch_weather, WX_EVERY_MS, 60000), ("news", fetch_news, NEWS_EVERY_MS, 120000),
+        ("radar", fetch_radar, RADAR_EVERY_MS, 120000), ("verse", fetch_verse, VERSE_EVERY_MS, 600000),
+        ("aurora", fetch_aurora, KP_EVERY_MS, 600000), ("ticker", fetch_ticker, TICKER_EVERY_MS, 180000))
+NIGHT_JOBS = ("clock", "nlalert", "aurora")     # the night screen shows nothing of the others
+due = {j[0]: ticks_ms() for j in JOBS}
+due["ticker"] = ticks_add(ticks_ms(), 30000)
+fails = {j[0]: 0 for j in JOBS}
+job_t = 0
+
+
+def job_done(ok):
+    global job
+    job = None
+    _, _, every, again = [j for j in JOBS if j[0] == job_name][0]
+    fails[job_name] = 0 if ok else min(fails[job_name] + 1, 8)
+    if not ok:
+        every = min(again << fails[job_name] - 1, 1800000)
+    if job_name == "nlalert":
+        every = NL_DAY_MS if fails[job_name] > 7 or ok and not is_night(ticks_ms()) else NL_NIGHT_MS
+    if job_name == "ticker" and ok and len(quotes) < len(TICKER_FLAT):
+        every = TICKER_FAST_MS
+    if job_name == "radar":
+        if ok and radar_missing():
+            every = 0
+        elif not ok and radar_ask is not None:
+            every = 5000
+    due[job_name] = ticks_add(ticks_ms(), every)
+
+
+def job_next(now):
+    for name, fn, _, _ in JOBS:
+        if ticks_diff(now, due[name]) < 0 or name == "verse" and not verse_art or name == "aurora" and not (sky and clock_set) \
+                or name == "nlalert" and not (NL_ALERT and clock_set):
+            continue
+        if name in NIGHT_JOBS or not is_night(now) or name == "radar" and radar_ask is not None or name == "weather" and not clock_set:
+            return name, fn
+    return "", None
+
+
 next_status = ticks_add(ticks_ms(), STATUS_EVERY_MS)
 next_rssi = graph_t = ticks_ms()
 page, arg, page_t0 = P_CO2, 0, ticks_ms()
@@ -2475,10 +2830,17 @@ while True:
     if ticks_diff(now, last_poll) >= 1000:
         last_poll = now
         try:
-            if scd.data_ready:
-                c, t_s, h_s = scd.measurement
+            ready = scd.data_ready
+            if ready:
+                co2_raw, t_s, h_s = scd.measurement
+                if scd_skip:
+                    scd_skip, last_restart, ready = 0, now, False
+                elif not CO2_MIN <= co2_raw <= CO2_MAX:
+                    ready = False
+                    scd_fault = "Wrong readings"
+                    log("SCD4x", "ignored", co2_raw, "ppm")
+            if ready:
                 gap = ticks_diff(now, last_sample)
-                co2_raw = int(c)
                 co2, temp, hum = co2_raw, t_s, h_s
                 last_sample = last_restart = now
                 sampled = True
@@ -2504,7 +2866,7 @@ while True:
                 log("CO2", "{} ppm (raw {}) | T {:.1f} C | RH {:.0f} % | P {} | gap {:.1f}s".format(
                     co2, co2_raw, temp, hum, "{:.1f} hPa".format(pres) if pres else "--", gap / 1000))
 
-                alarm_update(co2, now)
+                alarm_update(co2)
                 if not graph or ticks_diff(now, graph_t) >= GRAPH_STEP_MS:
                     graph_t = now
                     graph_add(co2)
@@ -2532,6 +2894,8 @@ while True:
         scd_fault = "Voltage dropped" if idle else "No sensor signal" if "MISSING" in info or "scan err" in info else "No new data"
         if idle:
             stats["idle"] += 1
+        elif scd_fault == "No sensor signal":
+            bus_clear()
         restart(idle)
         last_restart = ticks_ms()
 
@@ -2543,6 +2907,8 @@ while True:
         if pressed and not btn_was:
             if boom_t is not None:
                 boom_stop()
+            elif siren or alerts and not (alarm_on and snooze_t is None):
+                alert_button()
             elif alarm_on:
                 alarm_snooze(now)
             elif radar_ask is not None:
@@ -2550,7 +2916,7 @@ while True:
             else:
                 radar_ask, page, arg, page_t0 = now, P_RADAR, 0, now
                 if not radar_ready(now):
-                    next_radar = now
+                    due["radar"] = now
         btn_was = pressed
 
     if sampled and job is None and radar_unzip is None:
@@ -2564,22 +2930,12 @@ while True:
             while ticks_diff(ticks_ms(), now) < 40:
                 next(job)
         except StopIteration as e:
-            t, ok, job = ticks_ms(), e.value, None
-            if job_name == "clock":
-                next_clock = ticks_add(t, NTP_EVERY_MS if ok else 60000)
-            elif job_name == "weather":
-                next_wx = ticks_add(t, WX_EVERY_MS if ok else 60000)
-            elif job_name == "news":
-                next_news = ticks_add(t, NEWS_EVERY_MS if ok else 120000)
-            elif job_name == "verse":
-                next_verse = ticks_add(t, VERSE_EVERY_MS if ok else 600000)
-            elif job_name == "aurora":
-                next_aurora = ticks_add(t, KP_EVERY_MS if ok else 600000)
-            elif job_name == "radar":
-                next_radar = ticks_add(t, (120000 if radar_ask is None else 5000) if not ok else 0 if radar_missing() else RADAR_EVERY_MS)
-            else:
-                tgap = TICKER_FAST_MS if len(quotes) < len(TICKER_FLAT) else TICKER_EVERY_MS
-                next_tick = ticks_add(t, tgap if ok else 180000)
+            job_done(e.value)
+        if job is not None and ticks_diff(now, job_t) > JOB_MAX_MS:
+            job.close()
+            stats[job_name + "_fail"] += 1
+            log("FETCH", job_name, "stopped after", ticks_diff(now, job_t), "ms")
+            job_done(False)
 
     guard.step("Wi-Fi")
     # ----- Wi-Fi + online data (fetches right after a CO2 sample) -----
@@ -2607,12 +2963,13 @@ while True:
                 wifi_connect()
         elif (sampled or prev_state == ERROR) and ONLINE_FETCH and job is None and midnight is None and (    # encryption still stops the screen for a moment
                 page == P_CO2 and old_buf is None or night or radar_ask is not None):
-            for job_name, due, fn in (("clock", next_clock, sync_clock), ("weather", next_wx, fetch_weather), ("news", next_news, fetch_news),
-                                      ("radar", next_radar, fetch_radar), ("verse", next_verse if verse_art else ticks_add(now, 1000), fetch_verse),
-                                      ("aurora", next_aurora if sky and clock_set else ticks_add(now, 1000), fetch_aurora), ("ticker", next_tick, fetch_ticker)):
-                if ticks_diff(now, due) >= 0 and (job_name != "radar" or radar_ask is not None or not is_night(now)):
-                    job = fetch_steps(job_name, fn)
-                    break
+            if net_fails and net_fails % 6 == 0:
+                wifi_repair()
+                net_fails += 1
+            else:
+                job_name, fn = job_next(now)
+                if fn:
+                    job, job_t = fetch_steps(job_name, fn), now
 
     if USE_WIFI and ticks_diff(now, next_rssi) >= 0:
         next_rssi = ticks_add(now, 5000)
@@ -2622,6 +2979,8 @@ while True:
 
     # ----- state -----
     age = ticks_diff(now, last_sample)
+    alarm_tick(now, age)
+    alert_tick(now)
     if age > ERROR_MS:
         state = ERROR
     elif co2 is None:
@@ -2644,10 +3003,10 @@ while True:
     th = theme_now()
     if th != prev_theme:
         log("FEST", th[0] or "none", th[1] or "")
-        prev_theme = th
+        prev_theme, fest_t = th, None
 
     midnight = new_year_s()
-    party = midnight is not None and midnight >= -60 and not alarm_on
+    party = midnight is not None and midnight >= -60 and not alarm_on and not alerts
     if party and NEW_YEAR_SOUND and BUZZER_ENABLED:
         if boom is None and -50 <= midnight < -5:
             safe(boom_load)
@@ -2655,10 +3014,13 @@ while True:
             safe(boom_start, now)
     if boom_t is not None and ticks_diff(now, boom_t) > BOOM_MS:
         boom_stop()
-    night = is_night(now) and not (alarm_on and state == RUN) and not party
+    night = is_night(now) and not alarm_on and not alerts and not party
     led_scale = NIGHT_LED if night else DAY_LED
-    want = NIGHT_OLED if night else DAY_OLED
-    if want != contrast:
+    want = night_oled(now) if night else DAY_OLED
+    if oled_bad and ticks_diff(now, oled_t) > 1000 or ticks_diff(now, oled_t) > 60000:
+        oled_t, oled_bad = now, False
+        safe(oled_refresh)
+    if want != contrast and not oled_bad:
         contrast = want
         safe(oled_brightness, want, night)
 
@@ -2667,6 +3029,13 @@ while True:
     # ----- periodic status summary -----
     if ticks_diff(now, next_status) >= 0:
         next_status = ticks_add(now, STATUS_EVERY_MS)
+        for k in due:                        # the tick counter turns over after 6 days without Wi-Fi
+            if ticks_diff(now, due[k]) > 3600000:
+                due[k] = now
+        if radar_t is not None and not radar_ready(now):
+            radar_t = None
+        if quotes and ticks_diff(now, quotes_t) > OLD_MS:
+            quotes.clear()
         log("STATUS", ("wifi {} rssi {} | samples {} stalls {} idle-resets {} restarts {} | "
                        "scd_err {} (crc {}) bme_err {} oled_err {} | weather {}/{} news {}/{} | "
                        "clock {}/{} | ticker {}/{} | heap {} | night {}").format(
@@ -2679,16 +3048,22 @@ while True:
 
     # ----- page rotation (only CO2 and its graph when air is bad) -----
     bad_air = state == RUN and co2 >= CO2_HIGH
-    if alarm_on:
+    if alarm_on or alerts:
         radar_ask = None
     if radar_ask is not None:
         if not radar_ready(now) and ticks_diff(now, radar_ask) < 30000:
             page_t0 = now
         elif ticks_diff(now, page_t0) >= SHOW_MS[P_RADAR] or not radar_ready(now):
             radar_ask, page, page_t0 = None, P_CO2, now
-    elif state == WARMUP or alarm_on or (bad_air and page not in (P_CO2, P_GRAPH)):
+    elif state == WARMUP or alarm_on or alerts or (bad_air and page not in (P_CO2, P_GRAPH)):
         page, arg, page_t0 = P_CO2, 0, now
         del queue[:]
+    elif night:                              # only the clock is on: no pages, but it does mention meteors and aurora
+        if page != P_CO2 or ticks_diff(now, page_t0) >= SHOW_MS[P_CO2]:
+            page, arg, page_t0 = P_CO2, 0, now
+            del queue[:]
+            if sky and clock_set:
+                sky_look()
     elif ticks_diff(now, page_t0) >= SHOW_MS[page]:
         if page == P_CO2:
             cycles += 1
@@ -2703,7 +3078,10 @@ while True:
     guard.step("drawing")
     if ticks_diff(now, last_frame) >= (20 if old_buf is not None else 50 if party else 100):
         last_frame = now
-        if radar_ask is not None:
+        show_alert = alerts and (siren or not alarm_on or now // 4000 % 2)
+        if show_alert:
+            safe(draw_alert, now)
+        elif radar_ask is not None:
             safe(draw_radar, now)
         elif party:
             safe(draw_midnight, now, midnight)
@@ -2733,8 +3111,8 @@ while True:
             safe(draw_run, now, co2, temp, hum, pres, age)
         else:
             safe(draw_fallback, now, age)
-        safe(present, now, (state, page, arg if page != P_VERSE else 0) if not party else "party")      # the pillars stay for the next part
-        inv = state == RUN and alarm_on and (now // 500) % 2 == 1
+        safe(present, now, ("alert", alert_part(now)) if show_alert else (state, page, arg if page != P_VERSE else 0) if not party else "party")      # the pillars stay for the next part
+        inv = bool(siren or state == RUN and alarm_on) and (now // 500) % 2 == 1
         if inv != inverted:
             safe(oled.invert, inv)
             inverted = inv
